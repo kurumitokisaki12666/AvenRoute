@@ -74,6 +74,7 @@ pub struct AppConfig {
     pub mixed: Option<SocketAddr>,
     pub allow_lan: bool,
     pub mode: RouteMode,
+    pub unified_delay: bool,
     pub log_level: String,
     pub max_connections: usize,
     pub external_controller: Option<SocketAddr>,
@@ -139,6 +140,11 @@ pub struct DnsConfig {
     pub default_nameserver: Vec<String>,
     #[serde(default, rename = "proxy-server-nameserver", deserialize_with = "deserialize_null_default")]
     pub proxy_server_nameserver: Vec<String>,
+    #[serde(default, rename = "direct-nameserver", alias = "direct_nameserver", deserialize_with = "deserialize_null_default")]
+    pub direct_nameserver: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default, rename = "respect-rules", alias = "respect_rules", deserialize_with = "deserialize_null_default")]
+    pub respect_rules: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -495,6 +501,8 @@ struct MihomoYamlConfig {
     bind_address: Option<String>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default, rename = "unified-delay")]
+    unified_delay: Option<bool>,
     #[serde(default, rename = "log-level")]
     log_level: Option<String>,
     #[serde(default, rename = "max-connections")]
@@ -618,6 +626,7 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
         mixed: None,
         allow_lan: false,
         mode: RouteMode::Rule,
+        unified_delay: false,
         log_level: "info".to_owned(),
         max_connections: 1024,
         external_controller: None,
@@ -825,6 +834,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         mixed,
         allow_lan: yaml.allow_lan,
         mode,
+        unified_delay: yaml.unified_delay.unwrap_or(true),
         log_level: yaml.log_level.unwrap_or_else(|| "info".to_owned()),
         max_connections: yaml.max_connections.unwrap_or(1024),
         external_controller,
@@ -1246,6 +1256,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
         mixed,
         allow_lan,
         mode: RouteMode::Rule,
+        unified_delay: true,
         log_level: "info".to_owned(),
         max_connections: 1024,
         external_controller,

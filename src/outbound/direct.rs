@@ -11,7 +11,7 @@ use crate::route::Target;
 async fn resolve_direct_addrs(target: &Target, dns: &DnsResolver) -> io::Result<Vec<SocketAddr>> {
     match target.ip() {
         Some(ip) => Ok(vec![SocketAddr::new(ip, target.port())]),
-        None => dns.resolve(&target.dns_name(), target.port()).await,
+        None => dns.resolve_direct(&target.dns_name(), target.port(), None).await,
     }
 }
 
@@ -51,7 +51,7 @@ pub async fn connect_direct(
     let host = target.dns_name();
     let port = target.port();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let mut lookup = Box::pin(dns.resolve_inner(&host, port, Some(&tx)));
+    let mut lookup = Box::pin(dns.resolve_direct(&host, port, Some(&tx)));
     let first = tokio::select! {
         biased;
         all = &mut lookup => return connect_direct_addrs(&all?, blocked_local_ports).await,

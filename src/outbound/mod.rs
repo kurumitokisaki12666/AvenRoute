@@ -137,6 +137,7 @@ pub struct OutboundManager {
     delays: RwLock<HashMap<String, u16>>,
     dns: Arc<DnsResolver>,
     blocked_local_ports: Vec<u16>,
+    unified_delay: bool,
     pub warnings: Vec<String>,
 }
 
@@ -308,8 +309,14 @@ impl OutboundManager {
             delays: RwLock::new(HashMap::new()),
             dns,
             blocked_local_ports,
+            unified_delay: true,
             warnings,
         }
+    }
+
+    pub fn with_unified_delay(mut self, enabled: bool) -> Self {
+        self.unified_delay = enabled;
+        self
     }
 
     pub fn dns(&self) -> &Arc<DnsResolver> {
@@ -760,7 +767,8 @@ impl OutboundManager {
         let (use_tls, host, port, path) = parse_http_url(url)?;
         let target = Target::new(&host, port)?;
         let deadline = Duration::from_millis(timeout_ms.clamp(200, 15_000));
-        let start = Instant::now();
+        let unified = self.unified_delay;
+        let total_start = Instant::now();
 
         let stage = Arc::new(std::sync::Mutex::new(String::from("opening proxy connection")));
         let probe = async {
@@ -780,36 +788,23 @@ impl OutboundManager {
                 "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: AvenRoute/{}\r\nConnection: close\r\n\r\n",
                 env!("CARGO_PKG_VERSION")
             );
+            // Mihomo unified-delay: start the RTT clock after the proxy transport & TLS/REALITY
+            // handshake completes so cold connection setup overhead does not inflate reported delay.
+            let http_start = Instant::now();
             stream.write_all(req.as_bytes()).await?;
             stream.flush().await?;
 
             tls::stage("waiting for HTTP response from the probe destination");
-            let mut buf = [0u8; 256];
-            let mut used = 0;
-            loop {
-                if used == buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "probe status line too long",
-                    ));
-                }
-                let n = stream.read(&mut buf[used..]).await?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "incomplete probe status line",
-                    ));
-                }
-                used += n;
-                if let Some(end) = buf[..used].windows(2).position(|bytes| bytes == b"\r\n") {
-                    validate_http_probe_status(&buf[..end])?;
-                    break;
-                }
-            }
-            Ok(())
+            read_http_probe_response(&mut stream, false).await?;
+
+            Ok::<Duration, io::Error>(if unified {
+                http_start.elapsed()
+            } else {
+                total_start.elapsed()
+            })
         };
 
-        timeout(deadline, tls::PROBE_STAGE.scope(stage.clone(), probe)).await.map_err(|_| {
+        let measured = timeout(deadline, tls::PROBE_STAGE.scope(stage.clone(), probe)).await.map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("delay probe timed out while {}", stage.lock().unwrap()),
@@ -821,7 +816,7 @@ impl OutboundManager {
             io::Error::new(error.kind(), format!("{phase}: {error}"))
         })?;
 
-        let elapsed = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
+        let elapsed = measured.as_millis().min(u128::from(u16::MAX)) as u16;
         if let Ok(mut delays) = self.delays.write() {
             delays.insert(name.to_owned(), elapsed);
         }
@@ -948,6 +943,54 @@ impl OutboundManager {
     pub fn snapshot_proxy(&self, name: &str) -> Option<Value> {
         let all = self.snapshot_proxies();
         all.get("proxies")?.get(name).cloned()
+    }
+}
+
+async fn read_http_probe_response(
+    stream: &mut BoxStream,
+    drain_headers: bool,
+) -> io::Result<(u16, bool)> {
+    let mut buf = [0u8; 4096];
+    let mut used = 0;
+    let mut status_code: Option<u16> = None;
+    loop {
+        if used == buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "probe HTTP response headers too long",
+            ));
+        }
+        let n = stream.read(&mut buf[used..]).await?;
+        if n == 0 {
+            if let Some(code) = status_code {
+                return Ok((code, false));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete probe status line",
+            ));
+        }
+        used += n;
+        if status_code.is_none()
+            && let Some(end) = buf[..used].windows(2).position(|bytes| bytes == b"\r\n")
+        {
+            let code = validate_http_probe_status(&buf[..end])?;
+            if !drain_headers {
+                return Ok((code, false));
+            }
+            status_code = Some(code);
+        }
+        if let Some(code) = status_code
+            && let Some(hdr_end) = buf[..used].windows(4).position(|bytes| bytes == b"\r\n\r\n")
+        {
+            let headers = std::str::from_utf8(&buf[..hdr_end]).unwrap_or("");
+            let closed = headers.lines().skip(1).any(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.starts_with("connection:") && lower.contains("close")
+            });
+            let trailing = used > hdr_end + 4;
+            return Ok((code, !closed && !trailing));
+        }
     }
 }
 

@@ -520,13 +520,16 @@ fn build_reload_router(
         cfg.default_target.clone()
     };
     let sites = crate::route::Sites::load(&cfg, base_dir, &providers.rule_sets);
-    let outbounds = Arc::new(OutboundManager::new(
-        cfg.proxies,
-        &providers.proxy_sets,
-        cfg.proxy_groups,
-        Arc::clone(&dns),
-        blocked_local_ports,
-    ));
+    let outbounds = Arc::new(
+        OutboundManager::new(
+            cfg.proxies,
+            &providers.proxy_sets,
+            cfg.proxy_groups,
+            Arc::clone(&dns),
+            blocked_local_ports,
+        )
+        .with_unified_delay(cfg.unified_delay),
+    );
     let router = Arc::new(Router::new(
         cfg.rules,
         &providers.rule_sets,

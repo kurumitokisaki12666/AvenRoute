@@ -309,13 +309,16 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     };
 
     let sites = crate::route::Sites::load(&cfg, base_dir.as_deref(), &providers.rule_sets);
-    let outbounds = Arc::new(OutboundManager::new(
-        cfg.proxies,
-        &providers.proxy_sets,
-        cfg.proxy_groups,
-        Arc::clone(&dns),
-        blocked_local_ports.clone(),
-    ));
+    let outbounds = Arc::new(
+        OutboundManager::new(
+            cfg.proxies,
+            &providers.proxy_sets,
+            cfg.proxy_groups,
+            Arc::clone(&dns),
+            blocked_local_ports.clone(),
+        )
+        .with_unified_delay(cfg.unified_delay),
+    );
 
     let router = Arc::new(Router::new(
         cfg.rules,

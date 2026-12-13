@@ -291,7 +291,12 @@ impl Router {
                         crate::mrs::Set::Domains{..}=>host.is_some_and(|h|set.domain(h)),
                         crate::mrs::Set::Ranges(_)=>{
                             if cached_ips.is_none() && !no_resolve {
-                                cached_ips=Some(self.outbounds.dns().resolve(&effective_target.dns_name(),port).await.unwrap_or_default());
+                                let resolved = if name.eq_ignore_ascii_case("DIRECT") && self.outbounds.dns().has_direct_nameserver() {
+                                    self.outbounds.dns().resolve_direct(&effective_target.dns_name(),port,None).await
+                                } else {
+                                    self.outbounds.dns().resolve(&effective_target.dns_name(),port).await
+                                };
+                                cached_ips=Some(resolved.unwrap_or_default());
                             }
                             cached_ips.as_ref().is_some_and(|ips|ips.iter().any(|a|set.ip(a.ip())))
                         }
@@ -352,9 +357,20 @@ impl Router {
                         if *no_resolve {
                             continue;
                         }
-                        cached_ips = Some(self.outbounds.dns()
-                            .resolve(&effective_target.dns_name(), port)
-                            .await.unwrap_or_default());
+                        let resolved = if t.eq_ignore_ascii_case("DIRECT")
+                            && self.outbounds.dns().has_direct_nameserver()
+                        {
+                            self.outbounds
+                                .dns()
+                                .resolve_direct(&effective_target.dns_name(), port, None)
+                                .await
+                        } else {
+                            self.outbounds
+                                .dns()
+                                .resolve(&effective_target.dns_name(), port)
+                                .await
+                        };
+                        cached_ips = Some(resolved.unwrap_or_default());
                     }
                     if let Some(addrs) = &cached_ips
                         && addrs
@@ -373,9 +389,20 @@ impl Router {
                         if *no_resolve {
                             continue;
                         }
-                        cached_ips = Some(self.outbounds.dns()
-                            .resolve(&effective_target.dns_name(), port)
-                            .await.unwrap_or_default());
+                        let resolved = if t.eq_ignore_ascii_case("DIRECT")
+                            && self.outbounds.dns().has_direct_nameserver()
+                        {
+                            self.outbounds
+                                .dns()
+                                .resolve_direct(&effective_target.dns_name(), port, None)
+                                .await
+                        } else {
+                            self.outbounds
+                                .dns()
+                                .resolve(&effective_target.dns_name(), port)
+                                .await
+                        };
+                        cached_ips = Some(resolved.unwrap_or_default());
                     }
                     if let Some(addrs) = &cached_ips
                         && addrs.iter().any(|a| {

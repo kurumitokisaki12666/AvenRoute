@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.3
+
+- Implement Mihomo `dns.direct-nameserver` (with dedicated direct DNS cache) and
+  route `DIRECT` connections and `DIRECT`-targeted `RULE-SET`/`IP-CIDR`/`GEOIP`
+  evaluations through `direct-nameserver` so domestic CDN/GeoDNS domains resolve
+  to local ISP IPs instead of overseas DNS servers. Accept `dns.respect-rules`
+  without warning spam.
+- Implement Mihomo `unified-delay` (default `true` for Mihomo YAML) so delay
+  probes start the RTT timer after transport and TLS/REALITY handshakes finish,
+  aligning reported node latencies with Mihomo / Clash Meta clients.
+
 ## 0.3.2
 
 - Reuse the routing DNS snapshot for direct TCP and UDP, including Windows

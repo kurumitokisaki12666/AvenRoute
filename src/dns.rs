@@ -201,12 +201,14 @@ pub struct DnsResolver {
     listen: Option<SocketAddr>,
     system_resolver_fallback: bool,
     upstreams: Vec<Upstream>,
+    direct_upstreams: Vec<Upstream>,
     fallback: Vec<Upstream>,
     policies: Vec<DnsPolicy>,
     bootstrap_servers: Vec<SocketAddr>,
     encrypted_required: bool,
     pub warnings: Vec<String>,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    direct_cache: RwLock<HashMap<String, CacheEntry>>,
     slow_families: race::SlowFamilies,
     fake_range: Option<Ipv4Net>,
     fake_ip: Option<Arc<RwLock<FakeIpPool>>>,
@@ -271,6 +273,7 @@ pub fn validate_config(config: &DnsConfig) -> io::Result<()> {
         && config
             .nameserver
             .iter()
+            .chain(&config.direct_nameserver)
             .chain(&config.fallback)
             .chain(&config.default_nameserver)
             .chain(
@@ -320,6 +323,7 @@ impl DnsResolver {
             server.starts_with("tls://") || server.starts_with("quic://")
         });
         let upstreams = parse_upstreams(config.nameserver.iter().chain(ordinary), &mut warnings);
+        let direct_upstreams = parse_upstreams(&config.direct_nameserver, &mut warnings);
         let fallback = parse_upstreams(&config.fallback, &mut warnings);
         let bootstrap_servers = config
             .default_nameserver
@@ -392,12 +396,14 @@ impl DnsResolver {
             listen: listener_addr(config).expect("validated dns configuration"),
             system_resolver_fallback: config.system_resolver_fallback.unwrap_or(true),
             upstreams,
+            direct_upstreams,
             fallback,
             policies,
             bootstrap_servers,
             encrypted_required,
             warnings,
             cache: RwLock::new(HashMap::new()),
+            direct_cache: RwLock::new(HashMap::new()),
             slow_families: race::SlowFamilies::default(),
             fake_range,
             fake_ip: fake_range.map(|net| Arc::new(RwLock::new(FakeIpPool::new(net)))),
@@ -538,8 +544,64 @@ impl DnsResolver {
         Ok(response)
     }
 
+    pub fn has_direct_nameserver(&self) -> bool {
+        !self.direct_upstreams.is_empty()
+    }
+
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         self.resolve_inner(host, port, None).await
+    }
+
+    pub(crate) async fn resolve_direct(
+        &self,
+        host: &str,
+        port: u16,
+        early: race::Hint<'_>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
+        }
+        if !self.enabled || self.direct_upstreams.is_empty() {
+            return self.resolve_inner(host, port, early).await;
+        }
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(cache) = self.direct_cache.read()
+            && let Some(entry) = cache.get(&key)
+            && entry.expires_at > Instant::now()
+        {
+            return Ok(entry
+                .ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, port))
+                .collect());
+        }
+        let result = race::first_usable(&self.direct_upstreams, |server| {
+            self.resolve_on(server, &key, early)
+        })
+        .await;
+        if result.is_err() {
+            return self.resolve_inner(host, port, early).await;
+        }
+        let mut ips = result?;
+        for ip in &mut ips {
+            *ip = ip.to_canonical();
+        }
+        if let Ok(mut cache) = self.direct_cache.write() {
+            if cache.len() >= 4096 {
+                cache.retain(|_, entry| entry.expires_at > Instant::now());
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                key,
+                CacheEntry {
+                    ips: ips.clone(),
+                    expires_at: Instant::now() + CACHE_TTL,
+                },
+            );
+        }
+        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
     }
 
     pub(crate) async fn resolve_inner(

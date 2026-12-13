@@ -296,7 +296,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     let bootstrap_ctx = if !missing_http_rule_providers.is_empty() && (mixed_port > 0 || http_port > 0) {
         Some((
             missing_http_rule_providers,
-            cfg.rules.clone(),
+            cfg.clone(),
             providers.rule_sets.clone(),
             cfg.default_target.clone(),
             global_target.clone(),
@@ -387,7 +387,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
 
     if let Some((
         missing_rule_providers,
-        raw_rules,
+        bootstrap_cfg,
         mut rule_sets,
         default_target,
         global_target,
@@ -399,12 +399,13 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         let proxy_port = if mixed_port > 0 { mixed_port } else { http_port };
         let shared = Arc::clone(&shared_router);
         let outbounds_ref = Arc::clone(&outbounds);
+        let mut expected = Arc::clone(&router);
         tokio::spawn(async move {
             let proxy_url = format!("http://127.0.0.1:{proxy_port}");
             let mut remaining = missing_rule_providers;
             for delay_secs in [2u64, 8u64] {
                 tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                if remaining.is_empty() {
+                if remaining.is_empty() || !shared.read().is_ok_and(|r| Arc::ptr_eq(&r, &expected)) {
                     break;
                 }
                 eprintln!(
@@ -421,9 +422,6 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
                 else {
                     continue;
                 };
-                for warning in fetched.caches.publish() {
-                    eprintln!("[warn] {warning}");
-                }
                 let mut newly_loaded = 0usize;
                 for (name, rules) in fetched.rule_sets {
                     if !rules.is_empty() {
@@ -433,25 +431,29 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
                     }
                 }
                 if newly_loaded > 0 {
-                    let current_mode = shared
-                        .read()
-                        .map(|r| r.mode())
-                        .unwrap_or(crate::config::RouteMode::Rule);
+                    let sites = crate::route::Sites::load(&bootstrap_cfg, base_dir.as_deref(), &rule_sets);
                     match Router::new(
-                        raw_rules.clone(),
+                        bootstrap_cfg.rules.clone(),
                         &rule_sets,
                         default_target.clone(),
                         global_target.clone(),
-                        current_mode,
+                        expected.mode(),
                         Arc::clone(&outbounds_ref),
                         Arc::clone(&geoip),
                         strict_routing,
-                        crate::route::Sites::default(),
+                        sites,
                     ) {
                         Ok(updated) => {
-                            if let Ok(mut guard) = shared.write() {
-                                *guard = Arc::new(updated);
+                            // A concurrent subscription switch supersedes this bootstrap.
+                            let Ok(mut guard) = shared.write() else { return };
+                            if !Arc::ptr_eq(&guard, &expected) { return; }
+                            updated.set_mode(guard.mode());
+                            expected = Arc::new(updated);
+                            *guard = Arc::clone(&expected);
+                            for warning in fetched.caches.publish() {
+                                eprintln!("[warn] {warning}");
                             }
+                            drop(guard);
                             eprintln!(
                                 "[info] bootstrapped {newly_loaded} rule-provider(s) via proxy; routing table updated ({} remaining)",
                                 remaining.len()
@@ -518,6 +520,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
             tracker: Arc::clone(&tracker),
             secret: cfg.secret,
             authentication: auth,
+            max_connections: cfg.max_connections,
             allow_lan: cfg.allow_lan,
             mixed_port,
             socks_port,

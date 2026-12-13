@@ -423,7 +423,7 @@ impl DnsResolver {
         // A resolver without a socket listener can still answer TUN DNS queries.
         // Old router snapshots may issue mappings even after a reload starts.
         if self.fake_range != fake_range(config)? {
-            return Err(invalid_input(
+            return Err(io::Error::new(io::ErrorKind::Unsupported,
                 "changing active Fake-IP mode or range requires a restart",
             ));
         }

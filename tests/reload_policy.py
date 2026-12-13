@@ -52,6 +52,14 @@ def run(exe, root):
             return request("/proxies")["proxies"]["HK-01"]["server"]
 
         assert node() == "192.0.2.1"
+        assert request()["compatible-reload"] is True
+        for change in ["socks-port: 0", "secret: changed", "tun: {enable: true}",
+                       "dns: {enable: true, enhanced-mode: fake-ip}"]:
+            request("/configs?compatible=1", profile(b) + change + "\n", 409)
+            assert node() == "192.0.2.1"
+        request("/configs?compatible=1", profile(b), 204)
+        assert node() == "192.0.2.2"
+        print("PASS compatible reload: 4 conflicts preserve policy, compatible switch 204")
         for providers, n in [(b, 2), (a, 1), (b, 2)]:
             request(content=profile(providers), status=204)
             assert node() == f"192.0.2.{n}"

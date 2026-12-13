@@ -43,7 +43,7 @@ pub struct AuthCredential {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct TunConfig {
     #[serde(default)]
     pub enable: bool,

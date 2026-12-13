@@ -30,6 +30,7 @@ pub struct ApiState {
     pub tracker: Arc<ConnectionTracker>,
     pub secret: Option<String>,
     pub authentication: Arc<[crate::config::AuthCredential]>,
+    pub max_connections: usize,
     pub allow_lan: bool,
     pub mixed_port: u16,
     pub socks_port: u16,
@@ -259,6 +260,7 @@ async fn handle_client(
                         "socks-port": state.socks_port,
                         "mixed-port": state.mixed_port,
                         "allow-lan": state.allow_lan,
+                        "compatible-reload": true,
                         "mode": router.mode().as_str(),
                         "source-format": fmt,
                         "strict-routing": router.strict_routing(),
@@ -297,9 +299,10 @@ async fn handle_client(
                 let work = BlockingWork::for_reload(permit);
                 let current = state.current_router();
                 let deadline = Instant::now() + API_RELOAD_TIMEOUT;
+                let compatible_only = extract_query_param(query, "compatible").as_deref() == Some("1");
                 let result = timeout_at(
                     deadline,
-                    reload_router_from_path(cfg_path, &state, current, &work),
+                    reload_router_from_path(cfg_path, &state, current, &work, compatible_only),
                 )
                 .await;
                 let reply = match result {
@@ -323,7 +326,8 @@ async fn handle_client(
                         (204, None)
                     }
                     Ok(Err(err)) => {
-                        (400, Some(format!("reload failed: {err}")))
+                        let status = if compatible_only && err.kind() == io::ErrorKind::Unsupported { 409 } else { 400 };
+                        (status, Some(format!("reload failed: {err}")))
                     }
                     Err(_) => (504, Some("config reload timed out".to_owned())),
                 };
@@ -442,13 +446,28 @@ async fn reload_router_from_path(
     state: &ApiState,
     current: Arc<Router>,
     work: &BlockingWork,
+    compatible_only: bool,
 ) -> io::Result<PendingPolicy> {
     let (mut cfg, path) = work.run(move || {
         let source = read_bounded_text(&path, MAX_CONFIG_BYTES)?;
         let cfg = crate::config::load_config(Some(&path), &source)?;
         Ok((cfg, path))
     }).await?;
+    // Opt-in transactional switch. Do not fetch providers, publish caches or
+    // swap the router when immutable process settings would be ignored.
+    let restart = || io::Error::new(io::ErrorKind::Unsupported,
+        "listener, credentials, connection limit, TUN or Fake-IP change requires a restart");
+    if compatible_only && (cfg.secret != state.secret
+        || cfg.authentication.as_slice() != state.authentication.as_ref()
+        || cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
+        || state.active_tun.as_ref().is_some_and(|active| *active != cfg.tun)) {
+        return Err(restart());
+    }
+    let before = cfg.warnings.len();
     state.warn_restart_changes(&mut cfg)?;
+    if compatible_only && cfg.warnings.len() != before {
+        return Err(restart());
+    }
     if current.strict_routing() && !cfg.strict_routing {
         cfg.warnings.push("strict-routing downgraded true -> false".into());
     }
@@ -663,6 +682,7 @@ fn status_reason(code: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        409 => "Conflict",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
@@ -776,6 +796,7 @@ mod tests {
             tracker: Arc::new(ConnectionTracker::new()),
             secret: None,
             authentication: Arc::from([]),
+            max_connections: 128,
             allow_lan: false,
             mixed_port: 0,
             socks_port: 0,

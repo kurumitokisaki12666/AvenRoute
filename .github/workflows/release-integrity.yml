@@ -77,13 +77,10 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check signatures and build mode on downloaded artifacts
+      - name: Check Windows package integrity and build mode
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'published-assets'
           gh release download $env:TAG -D $dir
           if ($LASTEXITCODE) { throw 'Download failed' }
-          $pre = gh release view $env:TAG --json isPrerelease --jq .isPrerelease
-          if ($LASTEXITCODE) { throw 'Cannot determine release type' }
-          $testTag = if ($pre -ceq 'true') { $env:TAG } else { '' }
-          ./scripts/verify-windows-assets.ps1 -Directory $dir -PrereleaseTag $testTag
+          ./scripts/verify-windows-assets.ps1 -Directory $dir

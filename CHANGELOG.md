@@ -4,6 +4,13 @@
 
 ### Breaking changes
 
+- Migration warning for inbound authentication (also applies to 0.2.1
+  candidates). Older profiles that silently ignored invalid entries will
+  fail to start. A null or blank YAML value, a non-list, a missing colon or
+  either blank credential is rejected to prevent accidental anonymous access.
+  Use a list of quoted `'username:password'` pairs. Only omit the field or use
+  `authentication: []` if anonymous access is intentional. Run `--check` first.
+
 - Full builds now reject startup if an entire provider class has no usable
   entries. Fix the source, filter or cache before restarting. Partial
   availability still works in compatibility mode. Rejected reloads leave

@@ -670,9 +670,12 @@ where
     D: serde::Deserializer<'de>,
 {
     // Never include a submitted value in an error sent to stderr or the API.
-    let entries = Vec::<String>::deserialize(deserializer).map_err(|_| {
-        serde::de::Error::custom("authentication must be a list of username:password strings")
-    })?;
+    // serde_yaml accepts an implicit empty scalar as an empty sequence when
+    // asked for Vec directly. Only an explicit list may enable anonymous use.
+    let entries = Option::<Vec<String>>::deserialize(deserializer)
+        .ok().flatten().ok_or_else(|| serde::de::Error::custom(
+            "authentication must be a list of username:password strings"
+        ))?;
     entries.into_iter().enumerate().map(|(idx, entry)| {
         let (user, pass) = entry.split_once(':')
             .filter(|(u, p)| !u.trim().is_empty() && !p.trim().is_empty())
@@ -1276,7 +1279,7 @@ mod name_tests {
 
     #[test]
     fn malformed_authentication_fails_without_echoing_values() {
-        for value in ["null", "sensitive", "['sensitive']", "[':sensitive']", "['sensitive: ']",
+        for value in ["", "  # missing", "null", "sensitive", "['sensitive']", "[':sensitive']", "['sensitive: ']",
                       "['ok:yes', 'sensitive']", "[{user: sensitive}]"] {
             let error = parse_mihomo_yaml(&format!("mixed-port: 0\nauthentication: {value}"))
                 .expect_err("invalid authentication must not disable access control").to_string();

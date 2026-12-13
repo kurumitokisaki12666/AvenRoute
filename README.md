@@ -80,10 +80,19 @@ rule for the desired fallback.
 direct route in 0.1.9. All modes reject `DIRECT`, `REJECT` and `PASS` as custom
 names regardless of case. Empty names, outer whitespace and commas are invalid.
 
-For SOCKS5 and HTTP authentication, supply a list of nonblank
-`username:password` strings. Omit `authentication` or use `[]` only to allow
-anonymous access. A malformed entry fails validation even in compatibility
-mode. Restart the process to change this list or the controller secret.
+### Breaking change: inbound authentication
+
+Older configurations that relied on silently ignored entries will fail to start.
+This fail-closed behavior prevents accidental anonymous access. Both
+`authentication: null` and a bare `authentication:` are invalid, as are
+non-list values, missing colons and blank usernames or passwords. One invalid
+entry rejects the whole list even in compatibility mode.
+
+Before upgrading, replace invalid entries with a list of quoted
+`'username:password'` strings for SOCKS5 and HTTP. Only if anonymous access is
+intentional, omit the field or set `authentication: []`. Validate with
+`AvenRoute --check config.yaml` before stopping a running core.
+Restart the process to change this list or the controller secret.
 A policy reload with different credentials returns HTTP 400 and retains the
 old configuration.
 

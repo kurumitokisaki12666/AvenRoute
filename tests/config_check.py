@@ -49,6 +49,20 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
     for launch in (False, True):
         check("malformed auth startup" if launch else "malformed auth check",
               base+"authentication: ['not-for-logs']", False, "authentication", launch=launch)
+    for case, value in [
+        ("null", "null"), ("empty YAML value", ""), ("scalar", "SECRET-scalar"),
+        ("missing colon", "['SECRET-invalid']"), ("blank user", "[' :SECRET-pass']"),
+        ("blank pass", "['SECRET-user:  ']"), ("mixed list", "['user:SECRET-pass','SECRET-invalid']"),
+    ]:
+        for opening in (False, True):
+            file = root / "auth.yaml"
+            file.write_text("mixed-port: 0\nauthentication: " + value + "\n")
+            args = [sys.argv[1], *([] if opening else ["--check"]), file]
+            result = subprocess.run(args, timeout=10, capture_output=True)
+            assert result.returncode != 0 and b"authentication" in result.stderr, case
+            assert b"SECRET-" not in result.stderr + result.stdout, case
+            assert not result.stdout, case
+        print("PASS authentication fail-closed and redacted", case)
     check("bad port","mixed-port: 99999",False,"65535")
     check("duplicate proxies",base+"strict-routing: true\n"+f"proxies: [{node},{node}]",False,"duplicate")
     check("compatible duplicate proxies",base+f"proxies: [{node},{node}]",True,"duplicate")

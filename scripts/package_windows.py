@@ -24,7 +24,7 @@ def package(destination, driver):
     with zipfile.ZipFile(io.BytesIO(verified(driver, ARCHIVE))) as source:
         files = {"wintun.dll": verified(source.read("wintun/bin/amd64/wintun.dll"), DLL),
                  "WINTUN-LICENSE.txt": source.read("wintun/LICENSE.txt")}
-    for path in (EXE, Path("README.md"), Path("CHANGELOG.md"), Path("WINDOWS-TUN.md"),
+    for path in (EXE, Path("LICENSE"), Path("README.md"), Path("CHANGELOG.md"), Path("WINDOWS-TUN.md"),
                  Path("avenroute.example.yaml"), Path("avenroute.example.toml")):
         files[path.name] = path.read_bytes()
     version = subprocess.check_output([EXE, "--version"], text=True).strip()

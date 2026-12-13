@@ -61,13 +61,11 @@ impl ConnectionTracker {
         }
     }
 
-    fn subscribe_cancel(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.cancel_tx.subscribe()
-    }
-
-    fn register(&self, target: &Target, outbound: &str, network: &'static str) -> u64 {
+    fn register(&self, target: &Target, outbound: &str, network: &'static str)
+        -> (u64, tokio::sync::watch::Receiver<u64>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.active.write() {
+            let cancel = self.cancel_tx.subscribe();
             map.insert(
                 id,
                 ActiveConn {
@@ -78,8 +76,9 @@ impl ConnectionTracker {
                     network,
                 },
             );
+            return (id, cancel);
         }
-        id
+        (id, self.cancel_tx.subscribe())
     }
 
     fn unregister(&self, id: u64, up: u64, down: u64) {
@@ -93,9 +92,8 @@ impl ConnectionTracker {
     pub fn clear_active(&self) {
         if let Ok(mut map) = self.active.write() {
             map.clear();
+            self.cancel_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
-        let next = self.cancel_tx.borrow().wrapping_add(1);
-        let _ = self.cancel_tx.send(next);
     }
 
     pub fn snapshot(&self) -> Value {
@@ -237,13 +235,13 @@ impl RelayDirection {
     }
 }
 
-async fn relay<A, B>(client: &mut A, upstream: &mut B) -> io::Result<(u64, u64)>
+async fn relay_io<A, B>(
+    client: &mut A, upstream: &mut B, upload: &mut RelayDirection, download: &mut RelayDirection,
+) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut upload = RelayDirection::new();
-    let mut download = RelayDirection::new();
     let mut down_first = false;
     std::future::poll_fn(|cx| {
         down_first = !down_first;
@@ -259,6 +257,32 @@ where
             _ => Poll::Pending,
         }
     }).await
+}
+
+#[cfg(test)]
+async fn relay<A, B>(client: &mut A, upstream: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_io(client, upstream, &mut RelayDirection::new(), &mut RelayDirection::new()).await
+}
+
+async fn tracked_relay<B: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client, upstream: &mut B, tracker: &ConnectionTracker,
+    target: &Target, outbound: &str,
+) -> io::Result<()> {
+    let (id, mut cancel) = tracker.register(target, outbound, "tcp");
+    // Keep successful writes outside the cancelled future. Settle exactly once
+    // on EOF, a socket error or a controller-initiated disconnect.
+    let mut up = RelayDirection::new();
+    let mut down = RelayDirection::new();
+    let result = tokio::select! {
+        r = relay_io(client, upstream, &mut up, &mut down) => r.map(|_| ()),
+        _ = cancel.changed() => Ok(()),
+    };
+    tracker.unregister(id, up.total, down.total);
+    result
 }
 
 pub async fn handle(
@@ -279,15 +303,7 @@ pub async fn handle(
         Inbound::Redir => {
             let target = crate::redir::original(client.get_ref())?;
             let (mut upstream, name) = timeout(CONNECT_TIMEOUT, router.connect(&target)).await??;
-            let id = tracker.register(&target, &name, "tcp");
-            let mut cancel = tracker.subscribe_cancel();
-            let result = tokio::select! {
-                r = relay(&mut client, &mut upstream) => r,
-                _ = cancel.changed() => Ok((0, 0)),
-            };
-            let (up,down) = result.as_ref().copied().unwrap_or_default();
-            tracker.unregister(id,up,down);
-            return result.map(|_|());
+            return tracked_relay(&mut client, &mut upstream, tracker, &target, &name).await;
         }
         Inbound::Socks5 => Inbound::Socks5,
         Inbound::Http => Inbound::Http,
@@ -374,15 +390,7 @@ async fn handle_socks5(
             let local_bind = client.get_ref().local_addr().ok();
             reply_socks5(client, 0, local_bind).await?;
 
-            let conn_id = tracker.register(&target, &outbound_name, "tcp");
-            let mut cancel_rx = tracker.subscribe_cancel();
-            let copy_res = tokio::select! {
-                res = relay(client, &mut upstream) => res,
-                _ = cancel_rx.changed() => Ok((0, 0)),
-            };
-            let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
-            tracker.unregister(conn_id, up, down);
-            copy_res.map(|_| ())
+            tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await
         }
         SocksRequest::UdpAssociate => {
             handle_socks5_udp(client, peer_ip, router).await
@@ -691,15 +699,7 @@ async fn handle_http(
                 };
             reply_http(client, 200).await?;
 
-            let conn_id = tracker.register(&target, &outbound_name, "tcp");
-            let mut cancel_rx = tracker.subscribe_cancel();
-            let copy_res = tokio::select! {
-                res = relay(client, &mut upstream) => res,
-                _ = cancel_rx.changed() => Ok((0, 0)),
-            };
-            let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
-            tracker.unregister(conn_id, up, down);
-            copy_res.map(|_| ())
+            tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await
         }
         HttpRequest::Plain {
             target,
@@ -722,15 +722,7 @@ async fn handle_http(
                 };
             upstream.write_all(&rewritten_head).await?;
 
-            let conn_id = tracker.register(&target, &outbound_name, "tcp");
-            let mut cancel_rx = tracker.subscribe_cancel();
-            let copy_res = tokio::select! {
-                res = relay(client, &mut upstream) => res,
-                _ = cancel_rx.changed() => Ok((0, 0)),
-            };
-            let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
-            tracker.unregister(conn_id, up, down);
-            copy_res.map(|_| ())
+            tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await
         }
     }
 }

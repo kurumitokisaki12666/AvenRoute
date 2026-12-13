@@ -77,6 +77,7 @@ jobs:
       - run: python tests/group_check.py target/release/AvenRoute.exe
       - run: python tests/provider_check.py target/release/AvenRoute.exe
       - run: python tests/provider_transaction.py target/release/AvenRoute.exe
+      - run: python tests/relay_accounting.py target/release/AvenRoute.exe
       - run: python tests/windows_recovery.py target/release/AvenRoute.exe
       - run: python tests/smoke.py target/release/AvenRoute.exe
       - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe

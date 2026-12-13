@@ -23,7 +23,9 @@ RULES = b"payload: [fresh.example]\n"
 
 class Source(BaseHTTPRequestHandler):
     def do_GET(self):
-        data = {"/nodes": NODES, "/rules": RULES, "/bad": b"payload: [not-a-network]"}[self.path]
+        self.server.hits.append(self.path)
+        data = {"/deny": b"payload: ['127.0.0.1/32']", "/allow": b"payload: ['192.0.2.1/32']",
+                "/nodes": NODES, "/rules": RULES, "/bad": b"payload: [not-a-network]"}[self.path]
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -219,8 +221,23 @@ def exercise(root, url):
 
 
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Source) as srv:
+    srv.hits = []
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
+        cfg = Path(tmp) / "switch.yaml"
+        cfg.write_text(OLD)
+        with live(cfg) as (mixed, request):
+            for source in ["deny", "deny", "allow", "deny", "deny"]:
+                cfg.write_text(BASE + "rule-providers:\n"
+                               f"  shared: {{type: http, behavior: ipcidr, url: http://127.0.0.1:{srv.server_port}/{source}}}\n"
+                               "rules: ['RULE-SET,shared,REJECT', 'MATCH,DIRECT']\n")
+                assert request(True)[0] == 204
+                (rejected if source == "deny" else verify_direct)(mixed)
+                if srv.hits == ["/deny", "/allow"] and source == "deny":
+                    for file in (Path(tmp) / "provider_cache").glob("*.cache"):
+                        file.write_text("payload: [not-an-ip]")
+            assert srv.hits == ["/deny", "/allow", "/deny"], srv.hits
+            print("PASS five switches, three fetches, source isolation and corrupt cache refresh")
         semantic_checks(Path(tmp), f"http://127.0.0.1:{srv.server_port}")
         exercise(Path(tmp), f"http://127.0.0.1:{srv.server_port}")
     finally:

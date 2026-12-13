@@ -208,12 +208,22 @@ pub(crate) async fn load_rule_providers_via_proxy(
     .await
 }
 
-fn auto_rule_cache_path(name: &str) -> String {
-    let safe: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
-        .collect();
-    format!("provider_cache/{safe}.cache")
+// Do not let a second subscription with the same display name reuse a
+// different source. Keep credentials and long strings out of cache paths.
+fn auto_rule_cache_path(name: &str, cfg: &RuleProviderConfig) -> String {
+    let mut hash = blake3::Hasher::new();
+    for field in [name, cfg.url.as_deref().unwrap_or_default(),
+        cfg.behavior.as_deref().unwrap_or("classical"), cfg.format.as_deref().unwrap_or("yaml")] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    format!("provider_cache/{}.cache", hash.finalize().to_hex())
+}
+
+#[derive(Clone, Copy)]
+struct FetchPolicy {
+    fallback_on_parse_error: bool,
+    max_age: Option<Duration>,
 }
 
 pub(crate) async fn load_all_with_work(
@@ -262,7 +272,9 @@ pub(crate) async fn load_all_with_work(
         jobs.push(async move {
             let filter = cfg.filter.clone();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                (cfg.path.as_deref(), base_dir), work, true, false, move |bytes| {
+                (cfg.path.as_deref(), base_dir), work, FetchPolicy {
+                    fallback_on_parse_error: true, max_age: None,
+                }, move |bytes| {
                     let (nodes, skipped) = parse_proxy_provider(text(bytes)?, filter.as_deref(), strict)?;
                     if nodes.is_empty() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "no nodes match filter"));
@@ -280,7 +292,7 @@ pub(crate) async fn load_all_with_work(
                 && cfg.provider_type.eq_ignore_ascii_case("http")
                 && base_dir.is_some()
             {
-                Some(auto_rule_cache_path(name))
+                Some(auto_rule_cache_path(name, cfg))
             } else {
                 None
             };
@@ -290,7 +302,10 @@ pub(crate) async fn load_all_with_work(
                 && auto_cache.is_some();
             let effective_path = cfg.path.as_deref().or(auto_cache.as_deref());
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                (effective_path, base_dir), work, !strict || format.as_deref() == Some("mrs"), prefer_fresh_cache, move |bytes| {
+                (effective_path, base_dir), work, FetchPolicy {
+                    fallback_on_parse_error: !strict || format.as_deref() == Some("mrs"),
+                    max_age: prefer_fresh_cache.then(|| Duration::from_secs(cfg.interval.unwrap_or(86400))),
+                }, move |bytes| {
                     if format.as_deref() == Some("mrs") {
                         let set = crate::mrs::Set::read(bytes, &behavior)?;
                         return Ok(Batch::Rules(vec![RawRule::Mrs(Arc::new(set))]));
@@ -310,8 +325,7 @@ pub(crate) async fn load_all_with_work(
         }.boxed());
     }
 
-    // Check mode never writes caches. Keep runtime writes serialized, including
-    // when different providers intentionally share a cache path.
+    // Fetch concurrently, collect in declaration order and publish staged files serially.
     let mut caches = CacheBatch::default();
     let mut results = stream::iter(jobs).buffered(if work.check_only { 4 } else { 8 });
     while let Some((kind, name, result)) = results.next().await {
@@ -367,19 +381,30 @@ struct Fetched<T> {
 
 async fn fetch_provider_content<T:Send+'static>(
     client:&reqwest::Client, kind:&str,url:Option<&str>,(path,base):(Option<&str>,Option<&Path>),
-    work:&BlockingWork, fallback_on_parse_error:bool, prefer_fresh_cache:bool, parse:impl Fn(&[u8])->io::Result<T>+Send+'static
+    work:&BlockingWork, policy:FetchPolicy, parse:impl Fn(&[u8])->io::Result<T>+Send+Sync+'static
 )->io::Result<Fetched<T>>{
     let cache=path.map(|p|resolve_path(p,base));
-    let use_fresh_cache = prefer_fresh_cache
-        && cache.as_ref().is_some_and(|p| {
-            fs::metadata(p)
-                .ok()
+    let parse = Arc::new(parse);
+    let mut notice = None;
+    if let (Some(limit), Some(path)) = (policy.max_age, cache.clone()) {
+        let parser = Arc::clone(&parse);
+        // Validate even fresh files. Corruption must not suppress a refetch.
+        let result = work.run(move || {
+            let fresh = fs::symlink_metadata(&path).ok()
                 .filter(|m| m.is_file() && m.len() > 0)
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age < Duration::from_secs(24 * 3600))
-        });
-    let remote=if (work.offline || use_fresh_cache) && kind.eq_ignore_ascii_case("http") {
+                .is_some_and(|age| age < limit);
+            if !fresh { return Ok(None); }
+            parser(&read_bounded_file(&path, MAX_PROVIDER_BYTES)?).map(Some)
+        }).await;
+        match result {
+            Ok(Some(value)) => return Ok(Fetched { value, cache: None, diagnostic: None }),
+            Ok(None) => {}
+            Err(_) => notice = Some("invalid cached rules; refreshed from HTTP".to_owned()),
+        }
+    }
+    let remote=if work.offline && kind.eq_ignore_ascii_case("http") {
         None
     } else if kind.eq_ignore_ascii_case("http"){
         let url=url.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"HTTP provider missing URL"))?;
@@ -391,7 +416,7 @@ async fn fetch_provider_content<T:Send+'static>(
     else{return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsupported provider type"))};
     let check_only = work.check_only;
     work.run(move||{
-        let mut diagnostic = None;
+        let mut diagnostic = notice;
         if let Some(download)=remote{
             let downloaded = download.is_ok();
             match download.and_then(|bytes|Ok((parse(&bytes)?,bytes))){
@@ -405,7 +430,7 @@ async fn fetch_provider_content<T:Send+'static>(
                     return Ok(Fetched { value, cache: staged, diagnostic })
                 }
                 Err(e)=>{
-                    if downloaded && !fallback_on_parse_error { return Err(e); }
+                    if downloaded && !policy.fallback_on_parse_error { return Err(e); }
                     if !cache.as_ref().is_some_and(|p|p.is_file()){return Err(e)}
                     diagnostic = Some(format!("{e}; trying last cached provider"));
                 }
@@ -623,6 +648,20 @@ fn compile_entries(entries: Vec<String>, behavior: &str) -> Vec<RawRule> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_keys_distinguish_subscription_and_format() {
+        let mut cfg: super::RuleProviderConfig = serde_yaml::from_str(
+            "type: http\nurl: https://example.org/list?token=first\nbehavior: domain").unwrap();
+        let key = super::auto_rule_cache_path("a/b", &cfg);
+        assert!(!key.contains("token"));
+        assert_ne!(key, super::auto_rule_cache_path("a_b", &cfg));
+        cfg.url = Some("https://example.org/list?token=second".into());
+        assert_ne!(key, super::auto_rule_cache_path("a/b", &cfg));
+        cfg.url = Some("https://example.org/list?token=first".into());
+        cfg.format = Some("mrs".into());
+        assert_ne!(key, super::auto_rule_cache_path("a/b", &cfg));
+    }
+
     use super::*;
 
     #[test]

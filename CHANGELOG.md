@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+- Repair the Windows Clippy gate and test release version matching. Use the
+  complete Windows archive with Wintun, licenses, examples and documentation.
+- Add opt-in compatible reload with a conflict response before policy changes.
+  Late provider bootstrap results cannot undo a newer subscription switch.
+- Separate automatic rule caches by source and format, reuse fresh valid
+  entries and refetch malformed data to avoid stale or repeated downloads.
+- Windows binaries remain unsigned. Test administrator TUN and router hardware
+  separately. Non-native REALITY browser aliases do not represent distinct
+  browser implementations.
+
 ## 0.2.3
 
 - Validate text rule providers using the routing compiler before accepting a

@@ -27,12 +27,12 @@ Prebuilt packages are on the [Releases page](https://github.com/kurumitokisaki12
 
 | Package | What it is |
 | --- | --- |
-| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (unsigned in 0.2.3) |
+| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (unsigned in 0.3.1) |
 | `AvenRoute-<version>-windows-x86_64-unsigned-test.zip` | Windows x64 **unsigned test build** — see the warning below |
 | `AvenRoute-<version>-openwrt-mipsel_24kc.tar.gz` | OpenWrt router build (file-tree archive, not firmware) plus `OPENWRT.md` |
 | `AvenRoute-<version>-source.zip` | Source snapshot for building and review |
 
-> **Unsigned Windows executable.** Version 0.2.3 has no Authenticode signature. Windows may report an unknown publisher. Use the official GitHub release, compare SHA-256 before use and keep security checks enabled. The checksum verifies the downloaded bytes against the published file. It does not authenticate a publisher. Leave pinned client binaries in place.
+> **Unsigned Windows executable.** Version 0.3.1 has no Authenticode signature. Windows may report an unknown publisher. Use the official GitHub release, compare SHA-256 before use and keep security checks enabled. The checksum verifies the downloaded bytes against the published file. It does not authenticate a publisher. Leave pinned client binaries in place.
 
 If you want a graphical client instead of the bare core, use [Kazenlo](https://github.com/kurumiZafkiel12/Kazenlo), the Windows desktop controller built around AvenRoute.
 
@@ -322,9 +322,22 @@ Small-flow timing includes a new CONNECT tunnel and a one-byte request.
 Keep the two throughput methods separate. Loopback results are specific to
 the host and workload.
 
+## Switching configurations
+
+Check for `"compatible-reload": true` on `GET /configs` before sending
+`PUT /configs?compatible=1` with a local JSON body such as
+`{"path":"C:/profiles/work.yaml"}`. HTTP 204 swaps the policy for new
+connections. A 409 leaves the policy intact and requires a restart for changes
+to listeners, LAN exposure, credentials, connection limits, TUN or Fake-IP
+mode/range. A validation error is not a request to restart.
+Auto-managed HTTP rule caches use the provider name, URL, behavior and format.
+Fresh entries are reused for the configured interval (default 24 hours).
+Existing name-only cache files are ignored. Refresh online once after upgrading.
+Explicit file paths remain the operator's responsibility.
+
 ## Status and limitations
 
-The 0.2.3 release targets the full user-space proxy core. Windows TUN is
+The 0.3.1 release targets the full user-space proxy core. Windows TUN is
 experimental. Administrator-level route capture and recovery on physical
 hardware are outside the validated scope. See [WINDOWS-TUN.md](WINDOWS-TUN.md)
 before enabling it. OpenWrt device compatibility requires separate testing.

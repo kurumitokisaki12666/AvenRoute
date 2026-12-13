@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native', 'fix/0.2.1-core-gate', 'fix/0.2.2-relay-memory', 'fix/0.2.3-core-release']
+    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native', 'fix/0.2.1-core-gate', 'fix/0.2.2-relay-memory', 'fix/0.2.3-core-release', 'fix/0.3.1-release']
     tags: ['v*']
   pull_request:
     branches: [main]

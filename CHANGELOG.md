@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 (unreleased)
+## 0.3.2
 
 - Reuse the routing DNS snapshot for direct TCP and UDP, including Windows
   TUN. A failed lookup is remembered only for the current routing decision.

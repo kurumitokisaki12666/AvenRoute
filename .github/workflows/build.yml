@@ -96,6 +96,8 @@ jobs:
           $archive = "AvenRoute-$label-windows-x86_64.zip"
           python scripts/package_windows.py "artifacts/$archive"
           if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
+          python tests/windows_package.py "artifacts/$archive"
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged runtime verification failed' }
           $sha = (Get-FileHash -Algorithm SHA256 "artifacts/$archive").Hash.ToLowerInvariant()
           "$sha  $archive" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4

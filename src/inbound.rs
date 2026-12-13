@@ -39,6 +39,8 @@ struct ActiveConn {
     port: u16,
     outbound: String,
     network: &'static str,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
 }
 
 pub struct ConnectionTracker {
@@ -61,9 +63,24 @@ impl ConnectionTracker {
         }
     }
 
-    fn register(&self, target: &Target, outbound: &str, network: &'static str)
-        -> (u64, tokio::sync::watch::Receiver<u64>) {
+    pub(crate) fn add_traffic(&self, up: u64, down: u64) {
+        if up > 0 {
+            self.upload_total.fetch_add(up, Ordering::Relaxed);
+        }
+        if down > 0 {
+            self.download_total.fetch_add(down, Ordering::Relaxed);
+        }
+    }
+
+    fn register(
+        &self,
+        target: &Target,
+        outbound: &str,
+        network: &'static str,
+    ) -> (u64, tokio::sync::watch::Receiver<u64>, Arc<AtomicU64>, Arc<AtomicU64>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let upload = Arc::new(AtomicU64::new(0));
+        let download = Arc::new(AtomicU64::new(0));
         if let Ok(mut map) = self.active.write() {
             let cancel = self.cancel_tx.subscribe();
             map.insert(
@@ -74,16 +91,16 @@ impl ConnectionTracker {
                     port: target.port(),
                     outbound: outbound.to_owned(),
                     network,
+                    upload: Arc::clone(&upload),
+                    download: Arc::clone(&download),
                 },
             );
-            return (id, cancel);
+            return (id, cancel, upload, download);
         }
-        (id, self.cancel_tx.subscribe())
+        (id, self.cancel_tx.subscribe(), upload, download)
     }
 
-    fn unregister(&self, id: u64, up: u64, down: u64) {
-        self.upload_total.fetch_add(up, Ordering::Relaxed);
-        self.download_total.fetch_add(down, Ordering::Relaxed);
+    fn unregister(&self, id: u64) {
         if let Ok(mut map) = self.active.write() {
             map.remove(&id);
         }
@@ -105,6 +122,8 @@ impl ConnectionTracker {
                     .map(|c| {
                         json!({
                             "id": c.id.to_string(),
+                            "upload": c.upload.load(Ordering::Relaxed),
+                            "download": c.download.load(Ordering::Relaxed),
                             "metadata": {
                                 "network": c.network,
                                 "host": c.host,
@@ -151,7 +170,7 @@ enum RelayPhase {
     Done,
 }
 
-struct RelayDirection {
+struct RelayDirection<'a> {
     buf: Vec<u8>,
     burst: bool,
     lease: Option<tokio::sync::SemaphorePermit<'static>>,
@@ -160,9 +179,12 @@ struct RelayDirection {
     total: u64,
     dirty: bool,
     phase: RelayPhase,
+    conn_counter: Option<Arc<AtomicU64>>,
+    global_counter: Option<&'a AtomicU64>,
 }
 
-impl RelayDirection {
+impl<'a> RelayDirection<'a> {
+    #[cfg(test)]
     fn new() -> Self {
         Self {
             buf: vec![0; RELAY_START],
@@ -173,6 +195,23 @@ impl RelayDirection {
             total: 0,
             dirty: false,
             phase: RelayPhase::Copy,
+            conn_counter: None,
+            global_counter: None,
+        }
+    }
+
+    fn with_counters(conn_counter: Arc<AtomicU64>, global_counter: &'a AtomicU64) -> Self {
+        Self {
+            buf: vec![0; RELAY_START],
+            burst: false,
+            lease: None,
+            pos: 0,
+            cap: 0,
+            total: 0,
+            dirty: false,
+            phase: RelayPhase::Copy,
+            conn_counter: Some(conn_counter),
+            global_counter: Some(global_counter),
         }
     }
 
@@ -273,6 +312,12 @@ impl RelayDirection {
                     }
                     self.pos += n;
                     self.total += n as u64;
+                    if let Some(counter) = &self.conn_counter {
+                        counter.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    if let Some(global) = self.global_counter {
+                        global.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                     self.dirty = true;
                     if self.total - start >= RELAY_SLICE { break; }
                 }
@@ -284,7 +329,10 @@ impl RelayDirection {
 }
 
 async fn relay_io<A, B>(
-    client: &mut A, upstream: &mut B, upload: &mut RelayDirection, download: &mut RelayDirection,
+    client: &mut A,
+    upstream: &mut B,
+    upload: &mut RelayDirection<'_>,
+    download: &mut RelayDirection<'_>,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -316,20 +364,25 @@ where
     relay_io(client, upstream, &mut RelayDirection::new(), &mut RelayDirection::new()).await
 }
 
-async fn tracked_relay<B: AsyncRead + AsyncWrite + Unpin>(
-    client: &mut Client, upstream: &mut B, tracker: &ConnectionTracker,
-    target: &Target, outbound: &str,
-) -> io::Result<()> {
-    let (id, mut cancel) = tracker.register(target, outbound, "tcp");
-    // Keep successful writes outside the cancelled future. Settle exactly once
-    // on EOF, a socket error or a controller-initiated disconnect.
-    let mut up = RelayDirection::new();
-    let mut down = RelayDirection::new();
+pub(crate) async fn tracked_relay<A, B>(
+    client: &mut A,
+    upstream: &mut B,
+    tracker: &ConnectionTracker,
+    target: &Target,
+    outbound: &str,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (id, mut cancel, conn_up, conn_down) = tracker.register(target, outbound, "tcp");
+    let mut up = RelayDirection::with_counters(conn_up, &tracker.upload_total);
+    let mut down = RelayDirection::with_counters(conn_down, &tracker.download_total);
     let result = tokio::select! {
         r = relay_io(client, upstream, &mut up, &mut down) => r.map(|_| ()),
         _ = cancel.changed() => Ok(()),
     };
-    tracker.unregister(id, up.total, down.total);
+    tracker.unregister(id);
     result
 }
 

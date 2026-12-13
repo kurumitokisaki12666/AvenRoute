@@ -330,6 +330,7 @@ impl WindowsTun {
         self,
         cfg: TunConfig,
         router: Arc<RwLock<Arc<Router>>>,
+        tracker: Arc<crate::inbound::ConnectionTracker>,
     ) -> io::Result<()> {
         use tokio::sync::mpsc;
         let Self {
@@ -364,6 +365,7 @@ impl WindowsTun {
         run_data_plane(
             cfg,
             router,
+            tracker,
             tcp,
             mtu,
             false,
@@ -681,6 +683,7 @@ fn configure_wintun<const N: usize>(operation: &str, args: [&str; N]) -> io::Res
 async fn run_data_plane(
     cfg: TunConfig,
     router: Arc<RwLock<Arc<Router>>>,
+    tracker: Arc<crate::inbound::ConnectionTracker>,
     mut tcp: tcp::TcpLayer,
     mtu: usize,
     linux_ipv4_only: bool,
@@ -690,7 +693,7 @@ async fn run_data_plane(
     use std::future::{Future, poll_fn};
     use std::task::Poll;
     use std::time::Duration;
-    use tokio::io::{AsyncWriteExt, copy_bidirectional};
+    use tokio::io::AsyncWriteExt;
     use tokio::sync::Semaphore;
     use tokio::time::{Instant, sleep, timeout};
 
@@ -711,6 +714,7 @@ async fn run_data_plane(
                     }).abort_handle();
                 }
                 let router = router.read().unwrap().clone();
+                let tracker = Arc::clone(&tracker);
                 tokio::spawn(async move {
                     let Ok(target) = Target::new(&dest.ip().to_string(), dest.port()) else {
                         return;
@@ -733,12 +737,20 @@ async fn run_data_plane(
                     ).await else {
                         return;
                     };
-                    if !prefix.is_empty()
-                        && !matches!(timeout(Duration::from_secs(15), upstream.write_all(&prefix)).await, Ok(Ok(())))
-                    {
-                        return;
+                    if !prefix.is_empty() {
+                        if !matches!(timeout(Duration::from_secs(15), upstream.write_all(&prefix)).await, Ok(Ok(()))) {
+                            return;
+                        }
+                        tracker.add_traffic(prefix.len() as u64, 0);
                     }
-                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                    let _ = crate::inbound::tracked_relay(
+                        &mut client,
+                        &mut upstream,
+                        &tracker,
+                        &effective,
+                        &outbound,
+                    )
+                    .await;
                 }).abort_handle()
             }, &send);
             if let Some(delay) = tcp.poll_delay() {
@@ -768,6 +780,7 @@ async fn run_data_plane(
         };
         let hijack = hijack_dns(&cfg.dns_hijack, false, datagram.destination);
         let router = Arc::clone(&router);
+        let tracker = Arc::clone(&tracker);
         let send = send.clone();
         let direct_flows = direct_flows.clone();
         let UdpDatagram {
@@ -797,7 +810,10 @@ async fn run_data_plane(
                 .exchange_udp(&outbound, &effective, payload)
                 .await
             {
-                Ok(Some(reply)) => reply,
+                Ok(Some(reply)) => {
+                    tracker.add_traffic(payload.len() as u64, reply.len() as u64);
+                    reply
+                }
                 Ok(None) => {
                     let Ok(peer) = direct_udp_peer(&effective, router.outbounds(), resolved.as_deref()).await else {
                         return;
@@ -808,6 +824,7 @@ async fn run_data_plane(
                     {
                         return;
                     }
+                    tracker.add_traffic(payload.len() as u64, 0);
                     let key = udp_flow::FlowKey {
                         source,
                         destination,
@@ -821,6 +838,7 @@ async fn run_data_plane(
                         {
                             return false;
                         }
+                        tracker.add_traffic(0, reply.len() as u64);
                         if let Some(raw) = udp_reply(destination, source, reply, mtu) {
                             send(raw);
                         }
@@ -908,7 +926,11 @@ fn send_packet(session: &Arc<wintun::Session>, raw: &[u8]) {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub async fn start_tun(_cfg: TunConfig, _router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
+pub async fn start_tun(
+    _cfg: TunConfig,
+    _router: Arc<RwLock<Arc<Router>>>,
+    _tracker: Arc<crate::inbound::ConnectionTracker>,
+) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "TUN mode is supported on Windows and Linux",

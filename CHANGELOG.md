@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4
+
+- Wire `ConnectionTracker` into Windows and Linux TUN TCP/UDP forwarding so
+  TUN-mode download/upload throughput, cumulative traffic totals, active
+  connections (`GET /connections`), and `DELETE /connections` cancellation work
+  identically to explicit proxy inbounds.
+- Stream per-connection and global upload/download byte counters incrementally
+  during active relays (instead of only on connection close) and expose live
+  per-connection `upload` and `download` counts in `GET /connections`.
+
 ## 0.3.3
 
 - Implement Mihomo `dns.direct-nameserver` (with dedicated direct DNS cache) and

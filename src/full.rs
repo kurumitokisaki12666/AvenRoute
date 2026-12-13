@@ -477,11 +477,19 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     let mut servers = JoinSet::new();
     #[cfg(windows)]
     if let Some(tun) = prepared_tun {
-        servers.spawn(tun.serve(cfg.tun.clone(), Arc::clone(&shared_router)));
+        servers.spawn(tun.serve(
+            cfg.tun.clone(),
+            Arc::clone(&shared_router),
+            Arc::clone(&tracker),
+        ));
     }
     #[cfg(not(windows))]
     if cfg.tun.enable {
-        servers.spawn(tun::start_tun(cfg.tun.clone(), Arc::clone(&shared_router)));
+        servers.spawn(tun::start_tun(
+            cfg.tun.clone(),
+            Arc::clone(&shared_router),
+            Arc::clone(&tracker),
+        ));
     }
 
     if let Some(l) = dns_listener {

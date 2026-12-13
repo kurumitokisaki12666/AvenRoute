@@ -15,7 +15,11 @@ use super::tcp::TcpLayer;
 use crate::config::TunConfig;
 use crate::route::Router;
 
-pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
+pub async fn start_tun(
+    cfg: TunConfig,
+    router: Arc<RwLock<Arc<Router>>>,
+    tracker: Arc<crate::inbound::ConnectionTracker>,
+) -> io::Result<()> {
     let name = cfg.device.as_deref().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "Linux TUN requires tun.device")
     })?;
@@ -52,6 +56,7 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
         result = run_data_plane(
             cfg,
             router,
+            tracker,
             tcp,
             mtu,
             true,

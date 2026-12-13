@@ -475,8 +475,10 @@ async fn exchange_vless_udp(
     let transport = Transport::from_proxy(cfg)?;
     match cfg.flow.as_deref().map(str::trim).unwrap_or_default() {
         "" => {}
-        vision::FLOW
-            if matches!(transport, Transport::Tcp)
+        flow
+            if (flow.eq_ignore_ascii_case(vision::FLOW)
+                || flow.eq_ignore_ascii_case("xtls-rprx-vision-udp443"))
+                && matches!(transport, Transport::Tcp)
                 && cfg
                     .reality_opts
                     .as_ref()

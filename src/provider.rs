@@ -262,7 +262,7 @@ pub(crate) async fn load_all_with_work(
         jobs.push(async move {
             let filter = cfg.filter.clone();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                (cfg.path.as_deref(), base_dir), work, true, move |bytes| {
+                (cfg.path.as_deref(), base_dir), work, true, false, move |bytes| {
                     let (nodes, skipped) = parse_proxy_provider(text(bytes)?, filter.as_deref(), strict)?;
                     if nodes.is_empty() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "no nodes match filter"));
@@ -284,9 +284,13 @@ pub(crate) async fn load_all_with_work(
             } else {
                 None
             };
+            let prefer_fresh_cache = !work.check_only
+                && !work.offline
+                && work.proxy_url.is_none()
+                && auto_cache.is_some();
             let effective_path = cfg.path.as_deref().or(auto_cache.as_deref());
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                (effective_path, base_dir), work, !strict || format.as_deref() == Some("mrs"), move |bytes| {
+                (effective_path, base_dir), work, !strict || format.as_deref() == Some("mrs"), prefer_fresh_cache, move |bytes| {
                     if format.as_deref() == Some("mrs") {
                         let set = crate::mrs::Set::read(bytes, &behavior)?;
                         return Ok(Batch::Rules(vec![RawRule::Mrs(Arc::new(set))]));
@@ -363,10 +367,19 @@ struct Fetched<T> {
 
 async fn fetch_provider_content<T:Send+'static>(
     client:&reqwest::Client, kind:&str,url:Option<&str>,(path,base):(Option<&str>,Option<&Path>),
-    work:&BlockingWork, fallback_on_parse_error:bool, parse:impl Fn(&[u8])->io::Result<T>+Send+'static
+    work:&BlockingWork, fallback_on_parse_error:bool, prefer_fresh_cache:bool, parse:impl Fn(&[u8])->io::Result<T>+Send+'static
 )->io::Result<Fetched<T>>{
     let cache=path.map(|p|resolve_path(p,base));
-    let remote=if work.offline && kind.eq_ignore_ascii_case("http") {
+    let use_fresh_cache = prefer_fresh_cache
+        && cache.as_ref().is_some_and(|p| {
+            fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0)
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(24 * 3600))
+        });
+    let remote=if (work.offline || use_fresh_cache) && kind.eq_ignore_ascii_case("http") {
         None
     } else if kind.eq_ignore_ascii_case("http"){
         let url=url.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"HTTP provider missing URL"))?;

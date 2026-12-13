@@ -613,7 +613,8 @@ impl OutboundManager {
                     .map(str::trim)
                     .filter(|flow| !flow.is_empty())
                 {
-                    vision = flow == vision::FLOW
+                    vision = (flow.eq_ignore_ascii_case(vision::FLOW)
+                        || flow.eq_ignore_ascii_case("xtls-rprx-vision-udp443"))
                         && matches!(transport, Transport::Tcp)
                         && cfg
                             .reality_opts

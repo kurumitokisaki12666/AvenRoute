@@ -272,6 +272,35 @@ creating a draft. A successful branch build does not create a release.
 Keep repository rules restricting release tags and protect main separately.
 Workflows on earlier commits do not inherit these checks.
 
+## Windows relay measurements
+
+Use two local release builds from the same machine. Give them distinct
+filenames. Run each workload separately and allow loopback TIME_WAIT sockets
+to drain between runs, particularly after opening thousands of tunnels.
+Overlapping idle tests with the soak can exhaust the Windows dynamic port pool.
+The encrypted tests require OpenSSL on PATH and a local sing-box binary.
+They generate a disposable certificate for the loopback test server.
+
+```powershell
+py tests/relay_upload.py .\base.exe .\candidate.exe
+py tests/relay_metrics.py .\base.exe .\candidate.exe direct --rounds 8
+py tests/relay_metrics.py .\base.exe .\candidate.exe small --rounds 8
+py tests/relay_metrics.py .\base.exe .\candidate.exe idle
+py tests/relay_metrics.py .\base.exe .\candidate.exe trojan --server .\sing-box.exe
+py tests/relay_metrics.py .\base.exe .\candidate.exe hysteria2 --server .\sing-box.exe
+py tests/windows_soak.py .\candidate.exe 1800
+```
+
+The full TCP relay starts at 8 KiB per direction and grows each buffer once
+to 32 KiB on a full read or 256 KiB transferred. Handshake lookahead is 2 KiB.
+Report whole-process working set and incremental KiB per idle connection.
+Active duplex tunnels may retain 64 KiB in relay buffers until they close.
+The upload script hashes inline. The paired metrics script verifies numbered
+blocks after timing and emits JSON Lines with samples and summary statistics.
+Small-flow timing includes a new CONNECT tunnel and a one-byte request.
+Keep the two throughput methods separate. Loopback results are specific to
+the host and workload.
+
 ## Status and limitations
 
 AvenRoute is under active development. Recent Windows packages may be unsigned test builds, and administrator-level TUN behavior has not been verified on physical Windows hardware for every release — each release note states what was actually tested and what remains unverified. Read the note for the exact version you download, verify its SHA-256, and try TUN changes in a test environment first.

@@ -98,15 +98,16 @@ def bench(exe, cfg, listener, memory):
         proc.wait(5)
 
 
-with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    listener.settimeout(5)
-    cfg = Path(tmp) / "bench.yaml"
-    cfg.write_text("mixed-port: 0\nmax-connections: 1200\nrules: ['MATCH,DIRECT']\n")
-    samples = {exe: [] for exe in sys.argv[1:]}
-    for i in range(4):
-        for exe in list(samples)[::1 if i % 2 == 0 else -1]:
-            samples[exe].append(bench(exe, cfg, listener, i == 0))
-    for exe, values in samples.items():
-        print(Path(exe).name, "median", *map(statistics.median, zip(*values)))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        cfg = Path(tmp) / "bench.yaml"
+        cfg.write_text("mixed-port: 0\nmax-connections: 1200\nrules: ['MATCH,DIRECT']\n")
+        samples = {exe: [] for exe in sys.argv[1:]}
+        for i in range(4):
+            for exe in list(samples)[::1 if i % 2 == 0 else -1]:
+                samples[exe].append(bench(exe, cfg, listener, i == 0))
+        for exe, values in samples.items():
+            print(Path(exe).name, "median", *map(statistics.median, zip(*values)))

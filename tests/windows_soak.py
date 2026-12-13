@@ -64,7 +64,26 @@ def run(exe, seconds, root):
             count = reloads = rounds = 0
             start = time.monotonic()
             next_check = start
+            minute = 0
+            previous = (0, 0, 0)
+
+            def report():
+                nonlocal previous, minute
+                minute += 1
+                delta = tuple(n - prev for n, prev in zip((count, rounds, reloads), previous))
+                previous = (count, rounds, reloads)
+                memory, handles = sample(proc)
+                # Any incorrect response or transfer aborts the run at the assertion.
+                checked = sum(delta)
+                assert checked > 0
+                print(f"minute={minute} elapsed={time.monotonic()-start:.2f} rss_mib={memory} "
+                      f"handles={handles} long={delta[0]} short={delta[1]} "
+                      f"reload_204={delta[2]//2} reload_400={delta[2]//2} "
+                      f"checks_ok={checked}/{checked}", flush=True)
+
             while time.monotonic() - start < seconds:
+                if time.monotonic() - start >= (minute + 1) * 60:
+                    report()
                 if time.monotonic() >= next_check:
                     for text, expected in [(bad, 400), (valid, 204)]:
                         cfg.write_text(text)
@@ -89,6 +108,8 @@ def run(exe, seconds, root):
                     exchange((socks if rounds % 2 else connect)(short, mixed, listener), count)
                 rounds += 1
                 time.sleep(0.1)
+            if seconds >= (minute + 1) * 60:
+                report()
         time.sleep(0.5)
         print(f"drained RSS MiB, handles {sample(proc)}")
         stop.touch()

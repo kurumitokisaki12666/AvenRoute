@@ -242,102 +242,6 @@ where
     }).await
 }
 
-#[cfg(test)]
-mod relay_tests {
-    use super::*;
-    use tokio::io::duplex;
-
-    #[tokio::test]
-    async fn relay_moves_data_in_both_directions() {
-        let (mut a, mut client) = duplex(8);
-        let (mut b, mut server) = duplex(8);
-        a.write_all(b"hello").await.unwrap();
-        b.write_all(b"world").await.unwrap();
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
-        assert_eq!(relay(&mut client, &mut server).await.unwrap(), (5, 5));
-        let mut buf = [0; 5];
-        a.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"world");
-        b.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"hello");
-    }
-
-    #[tokio::test]
-    async fn relay_propagates_half_close() {
-        let (mut a, mut client) = duplex(2);
-        let (mut b, mut server) = duplex(2);
-        let exchange = async {
-            let left = async {
-                a.write_all(b"get").await.unwrap();
-                a.shutdown().await.unwrap();
-                let mut reply = Vec::new();
-                a.read_to_end(&mut reply).await.unwrap();
-                assert_eq!(reply, b"after EOF!");
-            };
-            let right = async {
-                let mut request = Vec::new();
-                b.read_to_end(&mut request).await.unwrap();
-                assert_eq!(request, b"get");
-                b.write_all(b"after EOF!").await.unwrap();
-                b.shutdown().await.unwrap();
-            };
-            tokio::join!(left, right);
-        };
-        let (counts, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(relay(&mut client, &mut server), exchange)
-        }).await.unwrap();
-        assert_eq!(counts.unwrap(), (3, 10));
-    }
-
-    #[tokio::test]
-    async fn relay_grows_buffers_without_losing_bytes() {
-        let (mut a, mut client) = duplex(65536);
-        let (mut b, mut server) = duplex(997);
-        let data: Vec<_> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
-        let mut received = Vec::new();
-        b.shutdown().await.unwrap();
-        let (counts, (), read) = timeout(Duration::from_secs(5), async {
-            tokio::join!(relay(&mut client, &mut server), async {
-                a.write_all(&data).await.unwrap();
-                a.shutdown().await.unwrap();
-            }, b.read_to_end(&mut received))
-        }).await.unwrap();
-        assert_eq!(read.unwrap(), data.len());
-        assert_eq!(counts.unwrap(), (data.len() as u64, 0));
-        assert_eq!(received, data);
-    }
-
-    #[test]
-    fn relay_grows_once_only_after_draining_a_burst_or_threshold() {
-        for (cap, total) in [(RELAY_START, 0), (11, RELAY_GROW_AFTER)] {
-            let mut d = RelayDirection::new();
-            d.total = RELAY_GROW_AFTER - 1;
-            d.grow_if_needed();
-            assert_eq!(d.buf.len(), RELAY_START);
-            d.cap = cap;
-            d.total = total;
-            d.grow_if_needed();
-            assert_eq!(d.buf.len(), RELAY_START);
-            d.pos = cap;
-            d.grow_if_needed();
-            assert_eq!(d.buf.len(), RELAY_GROW);
-            d.grow_if_needed();
-            assert_eq!(d.buf.len(), RELAY_GROW);
-        }
-    }
-
-    #[tokio::test]
-    async fn relay_write_zero_is_an_error() {
-        let mut state = RelayDirection::new();
-        let mut input: &[u8] = b"x";
-        let mut output = io::Cursor::new(&mut [][..]);
-        let error = std::future::poll_fn(|cx| state.poll(cx, &mut input, &mut output))
-            .await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
-    }
-}
-
 pub async fn handle(
     stream: TcpStream,
     inbound: Inbound,
@@ -965,4 +869,100 @@ async fn reply_http(client: &mut Client, code: u16) -> io::Result<()> {
         let _ = timeout(Duration::from_millis(100), tokio::io::copy(&mut tail, &mut sink)).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn relay_moves_data_in_both_directions() {
+        let (mut a, mut client) = duplex(8);
+        let (mut b, mut server) = duplex(8);
+        a.write_all(b"hello").await.unwrap();
+        b.write_all(b"world").await.unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert_eq!(relay(&mut client, &mut server).await.unwrap(), (5, 5));
+        let mut buf = [0; 5];
+        a.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"world");
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+    }
+
+    #[tokio::test]
+    async fn relay_propagates_half_close() {
+        let (mut a, mut client) = duplex(2);
+        let (mut b, mut server) = duplex(2);
+        let exchange = async {
+            let left = async {
+                a.write_all(b"get").await.unwrap();
+                a.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                a.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, b"after EOF!");
+            };
+            let right = async {
+                let mut request = Vec::new();
+                b.read_to_end(&mut request).await.unwrap();
+                assert_eq!(request, b"get");
+                b.write_all(b"after EOF!").await.unwrap();
+                b.shutdown().await.unwrap();
+            };
+            tokio::join!(left, right);
+        };
+        let (counts, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(relay(&mut client, &mut server), exchange)
+        }).await.unwrap();
+        assert_eq!(counts.unwrap(), (3, 10));
+    }
+
+    #[tokio::test]
+    async fn relay_grows_buffers_without_losing_bytes() {
+        let (mut a, mut client) = duplex(65536);
+        let (mut b, mut server) = duplex(997);
+        let data: Vec<_> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut received = Vec::new();
+        b.shutdown().await.unwrap();
+        let (counts, (), read) = timeout(Duration::from_secs(5), async {
+            tokio::join!(relay(&mut client, &mut server), async {
+                a.write_all(&data).await.unwrap();
+                a.shutdown().await.unwrap();
+            }, b.read_to_end(&mut received))
+        }).await.unwrap();
+        assert_eq!(read.unwrap(), data.len());
+        assert_eq!(counts.unwrap(), (data.len() as u64, 0));
+        assert_eq!(received, data);
+    }
+
+    #[test]
+    fn relay_grows_once_only_after_draining_a_burst_or_threshold() {
+        for (cap, total) in [(RELAY_START, 0), (11, RELAY_GROW_AFTER)] {
+            let mut d = RelayDirection::new();
+            d.total = RELAY_GROW_AFTER - 1;
+            d.grow_if_needed();
+            assert_eq!(d.buf.len(), RELAY_START);
+            d.cap = cap;
+            d.total = total;
+            d.grow_if_needed();
+            assert_eq!(d.buf.len(), RELAY_START);
+            d.pos = cap;
+            d.grow_if_needed();
+            assert_eq!(d.buf.len(), RELAY_GROW);
+            d.grow_if_needed();
+            assert_eq!(d.buf.len(), RELAY_GROW);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_write_zero_is_an_error() {
+        let mut state = RelayDirection::new();
+        let mut input: &[u8] = b"x";
+        let mut output = io::Cursor::new(&mut [][..]);
+        let error = std::future::poll_fn(|cx| state.poll(cx, &mut input, &mut output))
+            .await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
 }

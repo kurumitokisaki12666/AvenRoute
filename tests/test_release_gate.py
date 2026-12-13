@@ -42,6 +42,61 @@ class ReleaseGate(unittest.TestCase):
                 self.assertEqual(calls[2], "repos/test/core/commits/tags/" + self.tag + suffix)
                 self.assertIn("event=push&head_sha=" + self.head, calls[3])
 
+    def test_offline_tag_matrix(self):
+        # Every row runs the actual check_remote entry point. The REST replies
+        # and git SHA are synthetic, but GITHUB_OUTPUT is a real temporary file.
+        cases = [
+            ("0.2.1", "v0.2.1", "false"),
+            ("0.2.1", "v0.2.1-rc.1", "true"),
+            ("0.2.1", "v0.2.1-rc.0", None),
+            ("0.2.1", "v0.2.1-rc.01", None),
+            ("0.2.1", "v0.2.1-beta", None),
+            ("0.2.1", "v0.2.2", None),
+            ("0.2.1", "v0.2.1-rc.2.extra", None),
+            ("0.2.1", "v0x2x1-rc.3", None),
+            ("0.2.2", "v0.2.2", "false"),
+            ("0.2.2", "v0.2.2-rc.1", "true"),
+            ("0.2.2", "v0.2.1", None),
+        ]
+        for version, tag, expected in cases:
+            with self.subTest(tag=tag, version=version), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "output"
+                out.touch()
+                env = dict(GITHUB_OUTPUT=str(out), GITHUB_REPOSITORY="test/core",
+                           GITHUB_REF_NAME=tag, GITHUB_SHA=self.head)
+                refs = {"sha": self.head}
+                replies = {
+                    "repos/test/core/commits/heads/main": refs,
+                    f"repos/test/core/commits/tags/{tag}": refs,
+                    f"repos/test/core/actions/workflows/build.yml/runs?branch=main&event=push&head_sha={self.head}":
+                        {"workflow_runs": [self.success]},
+                }
+
+                def offline(command, **kwargs):
+                    if command == ["git", "rev-parse", "HEAD"]:
+                        return self.head
+                    self.assertEqual(command[:2], ["gh", "api"])
+                    return json.dumps(replies[command[2]]).encode()
+
+                with patch.dict(os.environ, env), patch("pathlib.Path.read_text",
+                        return_value=f'[package]\nversion = "{version}"'), patch(
+                        "subprocess.check_output", side_effect=offline) as api:
+                    if expected is None:
+                        with self.assertRaises(ValueError):
+                            check_remote()
+                        api.assert_not_called()
+                    else:
+                        check_remote()
+                        self.assertEqual(api.call_count, 4)
+                rows = out.read_text().splitlines()
+                if expected is None:
+                    self.assertEqual(rows, [])
+                    print(f"REJECT cargo={version} tag={tag} no outputs")
+                else:
+                    self.assertEqual(rows, [f"prerelease={expected}", f"version={version}"])
+                    print(f"ACCEPT cargo={version} tag={tag} prerelease={expected} "
+                          f"TAG_VERSION={version} AvenRoute-{tag[1:]}-windows-x86_64.zip")
+
     def test_refuse_ambiguous_versions(self):
         for tag in ("v0.2.2", "v0.2.10", "0.2.1", "v0.2.1-beta", "v0.2.1-rc",
                     "v0.2.1-rc.0", "v0.2.1-rc.01", "v0.2.1-rc.2.extra", "v0x2x1-rc.3"):

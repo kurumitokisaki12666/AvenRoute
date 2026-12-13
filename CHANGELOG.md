@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.3
+
+- Validate text rule providers using the routing compiler before accepting a
+  cache update. An unavailable referenced list can no longer silently remove
+  a block rule when a second provider is healthy. Check profiles before upgrade.
+- Report fallback and cache write failures in GET /configs so operators can
+  distinguish an accepted in-memory reload from a durable update.
+- Alternate TCP relay direction priority and bound work per turn to avoid
+  delaying a response behind a large upload. Retry interrupted operations.
+- Reuse drained large buffers between connections while keeping partial writes
+  private. Preserve byte totals after connection cancellation and TCP reset.
+- Exercise full streams through EOF in the direct benchmarks. Add regression
+  tests for cache integrity, interleaved I/O and controller accounting.
+- Windows x64 is unsigned. Windows TUN remains experimental. Verify SHA-256
+  and read the migration notes below, including inbound authentication.
+
 ## 0.2.2 (candidate)
 
 ### Breaking changes

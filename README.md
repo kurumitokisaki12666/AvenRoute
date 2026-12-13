@@ -5,7 +5,7 @@
 
 **纯 Rust 代理内核 · Mihomo YAML 导入 · 多协议出站 · Fake-IP DNS**
 
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE) ![Rust](https://img.shields.io/badge/Rust-DEA584) [![Release](https://img.shields.io/github/v/release/kurumiZafkiel12/AvenRoute)](https://github.com/kurumiZafkiel12/AvenRoute/releases)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE) ![Rust](https://img.shields.io/badge/Rust-DEA584) [![Release](https://img.shields.io/github/v/release/kurumitokisaki12666/AvenRoute)](https://github.com/kurumitokisaki12666/AvenRoute/releases)
 </div>
 
 AvenRoute is a Rust-native proxy core. It imports **Mihomo (Clash Meta) YAML** profiles directly, speaks the mainstream proxy protocols with pure-Rust implementations, routes by domain, IP, GeoIP and rule sets, and exposes a Clash-compatible External Controller API for GUI clients such as [Kazenlo](https://github.com/kurumiZafkiel12/Kazenlo).
@@ -23,16 +23,16 @@ It also runs on small hardware: the OpenWrt build targets `mipsel_24kc` routers 
 
 ## Download
 
-Prebuilt packages are on the [Releases page](https://github.com/kurumiZafkiel12/AvenRoute/releases). Always verify the download against the attached `SHA256SUMS.txt` before running it.
+Prebuilt packages are on the [Releases page](https://github.com/kurumitokisaki12666/AvenRoute/releases). Always verify the download against the attached `SHA256SUMS.txt` before running it.
 
 | Package | What it is |
 | --- | --- |
-| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (0.2.1 onwards, unsigned test builds) |
+| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (unsigned in 0.2.3) |
 | `AvenRoute-<version>-windows-x86_64-unsigned-test.zip` | Windows x64 **unsigned test build** — see the warning below |
 | `AvenRoute-<version>-openwrt-mipsel_24kc.tar.gz` | OpenWrt router build (file-tree archive, not firmware) plus `OPENWRT.md` |
 | `AvenRoute-<version>-source.zip` | Source snapshot for building and review |
 
-> **Unsigned test builds:** some recent Windows packages have no Authenticode signature, so Windows may warn about an unknown publisher. They are for testing only — verify the SHA-256 first, do not replace a trusted Kazenlo core with them, and do not disable signature checks or security protection to run them.
+> **Unsigned Windows executable.** Version 0.2.3 has no Authenticode signature. Windows may report an unknown publisher. Use the official GitHub release, compare SHA-256 before use and keep security checks enabled. The checksum verifies the downloaded bytes against the published file. It does not authenticate a publisher. Leave pinned client binaries in place.
 
 If you want a graphical client instead of the bare core, use [Kazenlo](https://github.com/kurumiZafkiel12/Kazenlo), the Windows desktop controller built around AvenRoute.
 
@@ -58,6 +58,13 @@ For each declared provider class (proxies and rules), preflight, startup and
 reload require at least one nonempty set before name deduplication. Since
 0.2.2 a complete outage of either class also blocks ordinary startup. Partial
 failures warn in compatibility mode. Use `strict-routing: true` to reject them.
+In 0.2.3 a declared rule provider used by a RULE-SET needs at least one
+compilable entry even if another provider works. Compatibility mode can use
+a valid previous HTTP cache if the replacement has no effective rules.
+Strict mode rejects invalid downloaded text rules. Inspect GET /configs
+warnings for fallback and cache write errors. A 204 confirms the live policy
+change. Stale disk caches can affect offline restarts.
+
 Failed reloads preserve the live policy and existing caches. Downloads are
 staged during validation. After policy acceptance each cache is replaced
 individually, with a warning on disk errors. This does not provide crash
@@ -291,19 +298,29 @@ py tests/relay_metrics.py .\base.exe .\candidate.exe hysteria2 --server .\sing-b
 py tests/windows_soak.py .\candidate.exe 1800
 ```
 
-The full TCP relay starts at 8 KiB per direction and grows each buffer once
-to 32 KiB on a full read or 256 KiB transferred. Handshake lookahead is 2 KiB.
-Report whole-process working set and incremental KiB per idle connection.
-Active duplex tunnels may retain 64 KiB in relay buffers until they close.
+The full TCP relay starts at 8 KiB per direction. A full read or 256 KiB
+transferred enables 32 KiB buffers. Sustained transfers can borrow a 128 KiB
+buffer. The process limits concurrent bulk leases to 128. Each worker can
+cache one drained buffer of each larger size. A partial write keeps its
+buffer until the pending bytes have been written. Handshake lookahead is
+2 KiB. Measure whole-process working set and incremental KiB per connection
+both before and after a burst. The relay alternates which direction runs
+first and bounds work per poll.
+
 The upload script hashes inline. The paired metrics script verifies numbered
 blocks after timing and emits JSON Lines with samples and summary statistics.
+Direct transfers also require EOF after the exact payload.
 Small-flow timing includes a new CONNECT tunnel and a one-byte request.
 Keep the two throughput methods separate. Loopback results are specific to
 the host and workload.
 
 ## Status and limitations
 
-AvenRoute is under active development. Recent Windows packages may be unsigned test builds, and administrator-level TUN behavior has not been verified on physical Windows hardware for every release — each release note states what was actually tested and what remains unverified. Read the note for the exact version you download, verify its SHA-256, and try TUN changes in a test environment first.
+The 0.2.3 release targets the full user-space proxy core. Windows TUN is
+experimental. Administrator-level route capture and recovery on physical
+hardware are outside the validated scope. See [WINDOWS-TUN.md](WINDOWS-TUN.md)
+before enabling it. OpenWrt device compatibility requires separate testing.
+Throughput depends on the platform, workload and peer.
 
 ## License
 

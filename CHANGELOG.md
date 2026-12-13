@@ -26,6 +26,10 @@
 
 ### Diagnostics and distribution
 
+- Require a passing main push build for the tagged commit. Accept explicit
+  `-rc.N` prerelease channels without changing the engine version. Draft releases
+  record the source revision and checksums.
+
 - Check providers concurrently, default to a 30-second deadline, support
   `--check-timeout SECS` and `--offline`, and detect static listener conflicts.
 - Report active TUN settings, restart-only changes and strict-mode downgrades on reload.

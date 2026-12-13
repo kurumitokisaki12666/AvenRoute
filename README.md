@@ -27,7 +27,7 @@ Prebuilt packages are on the [Releases page](https://github.com/kurumiZafkiel12/
 
 | Package | What it is |
 | --- | --- |
-| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`) with example configuration |
+| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (0.2.1 onwards, unsigned test builds) |
 | `AvenRoute-<version>-windows-x86_64-unsigned-test.zip` | Windows x64 **unsigned test build** — see the warning below |
 | `AvenRoute-<version>-openwrt-mipsel_24kc.tar.gz` | OpenWrt router build (file-tree archive, not firmware) plus `OPENWRT.md` |
 | `AvenRoute-<version>-source.zip` | Source snapshot for building and review |
@@ -240,9 +240,24 @@ cargo build --release --locked --features chrome-tls
 
 The Rust package is named `avenroute`; the produced binary is `AvenRoute.exe` on Windows.
 
+## Release verification
+
+The full engine uses a numeric version. A tag of `vX.Y.Z-rc.N` identifies a
+prerelease channel (positive N, no leading zeros) for engine `X.Y.Z`. The
+Windows archive includes the channel in its name. Both the executable and
+controller report the engine version. Compare the tag, source commit and
+checksums in the release together. A version string alone cannot identify
+a particular build.
+
+A tag build requires the exact current main commit and a successful latest
+main push run of build.yml for that commit. Refs are checked again before
+creating a draft. A successful branch build does not create a release.
+Keep repository rules restricting release tags and protect main separately.
+Workflows on earlier commits do not inherit these checks.
+
 ## Status and limitations
 
-AvenRoute is under active development and the version number is still 0.1.x. Recent Windows packages may be unsigned test builds, and administrator-level TUN behavior has not been verified on physical Windows hardware for every release — each release note states what was actually tested and what remains unverified. Read the note for the exact version you download, verify its SHA-256, and try TUN changes in a test environment first.
+AvenRoute is under active development. Recent Windows packages may be unsigned test builds, and administrator-level TUN behavior has not been verified on physical Windows hardware for every release — each release note states what was actually tested and what remains unverified. Read the note for the exact version you download, verify its SHA-256, and try TUN changes in a test environment first.
 
 ## License
 

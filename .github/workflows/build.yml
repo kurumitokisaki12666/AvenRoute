@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native']
+    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native', 'fix/0.2.1-core-gate']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -12,9 +12,31 @@ permissions:
   contents: read
 
 jobs:
+  policy:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/test_release_gate.py
+      - name: Require a tested main commit and exact tag
+        id: tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_gate.py
+
   router:
+    needs: policy
     uses: ./.github/workflows/openwrt.yml
   linux:
+    needs: policy
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -38,6 +60,7 @@ jobs:
           sudo bash tests/linux_tun.sh "$PWD/target/debug/AvenRoute" "$(id -u)" "$(id -g)"
 
   windows:
+    needs: policy
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,18 +79,21 @@ jobs:
       - run: python tests/windows_recovery.py target/release/AvenRoute.exe
       - run: python tests/smoke.py target/release/AvenRoute.exe
       - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe
+      - name: Exercise live connections across policy swaps
+        timeout-minutes: 2
+        run: python tests/windows_soak.py target/release/AvenRoute.exe 15
       - name: Package verified executable
         shell: pwsh
         env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
+          TAG_VERSION: ${{ needs.policy.outputs.version }}
         run: |
           $versionOutput = & target/release/AvenRoute.exe --version
           if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^AvenRoute ([0-9][0-9A-Za-z.+-]*)$') { throw 'Unexpected version output' }
           $version = $Matches[1]
-          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$version") { throw 'Version does not match tag' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:TAG_VERSION -cne $version) { throw 'Binary does not match approved version' }
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          $archive = "AvenRoute-$version-windows-x86_64.zip"
+          $label = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { $version }
+          $archive = "AvenRoute-$label-windows-x86_64.zip"
           python scripts/package_windows.py "artifacts/$archive"
           if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
           $sha = (Get-FileHash -Algorithm SHA256 "artifacts/$archive").Hash.ToLowerInvariant()
@@ -80,7 +106,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, router]
+    needs: [policy, linux, windows, router]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -105,7 +131,27 @@ jobs:
           set -euo pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > tags
           if grep -Fxq "$GITHUB_REF_NAME" tags; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
-      - run: cp artifacts/SHA256SUMS.txt release-body.txt
+      - name: Recheck refs and prepare a traceable draft
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.policy.outputs.version }}
+        run: |
+          set -euo pipefail
+          for ref in heads/main "tags/$GITHUB_REF_NAME"; do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq .sha)" = "$GITHUB_SHA"
+          done
+          {
+            echo "AvenRoute $GITHUB_REF_NAME (engine $VERSION)"
+            echo
+            echo "Source commit $GITHUB_SHA"
+            echo
+            echo "The Windows binary is unsigned. Verify the checksums before testing."
+            echo
+            echo '~~~text'
+            cat artifacts/SHA256SUMS.txt
+            echo '~~~'
+          } > release-body.txt
       - uses: softprops/action-gh-release@v2
         if: steps.existing.outputs.skip != 'true'
         with:
@@ -113,4 +159,4 @@ jobs:
           files: artifacts/*
           fail_on_unmatched_files: true
           draft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ needs.policy.outputs.prerelease == 'true' }}

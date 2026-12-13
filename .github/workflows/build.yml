@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native', 'fix/0.2.1-core-gate', 'fix/0.2.2-relay-memory', 'fix/0.2.3-core-release', 'fix/0.3.1-release']
+    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native', 'fix/0.2.1-core-gate', 'fix/0.2.2-relay-memory', 'fix/0.2.3-core-release', 'fix/0.3.1-release', 'perf/0.3.2-direct']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -86,6 +86,7 @@ jobs:
           python tests/relay_metrics.py comparison.exe target/release/AvenRoute.exe direct --mib 8 --rounds 2
       - run: python tests/windows_recovery.py target/release/AvenRoute.exe
       - run: python tests/smoke.py target/release/AvenRoute.exe
+      - run: python tests/direct_latency.py target/release/AvenRoute.exe
       - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe
       - name: Exercise live connections across policy swaps
         timeout-minutes: 2

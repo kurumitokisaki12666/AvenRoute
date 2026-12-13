@@ -279,6 +279,14 @@ creating a draft. A successful branch build does not create a release.
 Keep repository rules restricting release tags and protect main separately.
 Workflows on earlier commits do not inherit these checks.
 
+Windows core signing is optional. Publish the unsigned status with the
+archive SHA-256. The Windows check still rejects development markers, invalid
+signatures, an unexpected PE architecture or an unapproved Wintun DLL.
+Use the Publish verified draft workflow on main with the stable tag and
+SHA-256 of the reviewed SHA256SUMS.txt file. Leave publication disabled for
+a dry run. After publication, rerun Release integrity from main for the tag
+and verify the public download independently.
+
 ## Windows relay measurements
 
 Use two local release builds from the same machine. Give them distinct

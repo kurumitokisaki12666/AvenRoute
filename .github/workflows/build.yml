@@ -25,6 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tests/test_release_gate.py
+      - run: python3 tests/test_draft.py
       - name: Require a tested main commit and exact tag
         id: tag
         if: github.ref_type == 'tag'
@@ -105,6 +106,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
           python tests/windows_package.py "artifacts/$archive"
           if ($LASTEXITCODE -ne 0) { throw 'Packaged runtime verification failed' }
+          ./scripts/verify-windows-assets.ps1 -Directory artifacts
+          ./tests/windows_asset_policy.ps1 -Executable target/release/AvenRoute.exe
           $sha = (Get-FileHash -Algorithm SHA256 "artifacts/$archive").Hash.ToLowerInvariant()
           "$sha  $archive" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
@@ -155,7 +158,7 @@ jobs:
             echo
             echo "Source commit $GITHUB_SHA"
             echo
-            echo "The Windows binary is unsigned. Verify the checksums before testing."
+            echo "The Windows binary is unsigned. Verify SHA-256 before use."
             echo
             echo '~~~text'
             cat artifacts/SHA256SUMS.txt

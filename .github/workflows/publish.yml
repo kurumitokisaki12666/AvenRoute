@@ -1,0 +1,53 @@
+name: Publish verified draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable tag to verify
+        required: true
+        type: string
+      sums_sha256:
+        description: SHA-256 of the reviewed SHA256SUMS.txt file
+        required: true
+        type: string
+      publish:
+        description: Publish after all checks pass
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  actions: read
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    concurrency: publish-avenroute
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SUMS_SHA256: ${{ inputs.sums_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify draft files, Windows images and release notes
+        shell: pwsh
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid tag' }
+          gh release download $env:TAG -D assets
+          if ($LASTEXITCODE) { throw 'Download failed' }
+          python scripts/verify_draft.py assets
+          if ($LASTEXITCODE) { throw 'Draft verification failed' }
+          ./scripts/verify-windows-assets.ps1 -Directory assets
+      - name: Recheck remote digests and publish
+        if: inputs.publish
+        shell: pwsh
+        run: |
+          python scripts/verify_draft.py assets
+          if ($LASTEXITCODE) { throw 'Draft changed' }
+          gh release edit $env:TAG --draft=false --latest
+          if ($LASTEXITCODE) { throw 'Publication failed' }

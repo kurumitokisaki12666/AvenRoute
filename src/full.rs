@@ -169,7 +169,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
 
     // Load providers (proxy-providers & rule-providers)
     let provider_total = cfg.proxy_providers.len() + cfg.rule_providers.len();
-    if provider_total > 0 {
+    if !check_only && provider_total > 0 {
         eprintln!("[info] loading {provider_total} providers...");
     }
     let mut providers = provider::load_all_providers(
@@ -182,7 +182,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     )
     .await?;
     providers.require_available(&cfg, check_only)?;
-    if provider_total > 0 {
+    if !check_only && provider_total > 0 {
         eprintln!("[info] providers ready");
     }
     let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
@@ -202,7 +202,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         eprintln!("[warn] {warning}");
     }
     let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir.as_deref()));
-    if let Some(mmdb) = geoip.loaded_path() {
+    if !check_only && let Some(mmdb) = geoip.loaded_path() {
         eprintln!("[info] loaded GeoIP database: {}", mmdb.display());
     }
 

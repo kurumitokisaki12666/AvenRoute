@@ -40,6 +40,10 @@ class DraftTests(unittest.TestCase):
         self.release["assets"][0]["digest"] = "sha256:" + "0" * 64
         self.assertRaisesRegex(ValueError, "remote digest", self.check)
 
+    def test_unrelated_file_in_download_directory(self):
+        (self.root / "icon.svg").write_bytes(b"unrelated")
+        self.assertRaisesRegex(ValueError, "asset set", self.check)
+
     def test_omitted_asset(self):
         self.release["assets"].pop()
         self.assertRaisesRegex(ValueError, "asset set", self.check)

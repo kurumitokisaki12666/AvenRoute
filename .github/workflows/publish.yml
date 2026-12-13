@@ -38,16 +38,19 @@ jobs:
         shell: pwsh
         run: |
           if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid tag' }
-          gh release download $env:TAG -D assets
+          $folder = Join-Path $env:RUNNER_TEMP 'verified-download'
+          New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
+          gh release download $env:TAG -D $folder
           if ($LASTEXITCODE) { throw 'Download failed' }
-          python scripts/verify_draft.py assets
+          python scripts/verify_draft.py $folder
           if ($LASTEXITCODE) { throw 'Draft verification failed' }
-          ./scripts/verify-windows-assets.ps1 -Directory assets
+          ./scripts/verify-windows-assets.ps1 -Directory $folder
       - name: Recheck remote digests and publish
         if: inputs.publish
         shell: pwsh
         run: |
-          python scripts/verify_draft.py assets
+          $folder = Join-Path $env:RUNNER_TEMP 'verified-download'
+          python scripts/verify_draft.py $folder
           if ($LASTEXITCODE) { throw 'Draft changed' }
           gh release edit $env:TAG --draft=false --latest
           if ($LASTEXITCODE) { throw 'Publication failed' }

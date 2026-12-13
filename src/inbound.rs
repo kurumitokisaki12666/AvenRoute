@@ -131,6 +131,17 @@ const RELAY_GROW_AFTER: u64 = 256 * 1024;
 // A socket read and write each consume Tokio budget. Leave room for the
 // opposite direction and other tasks even when both sockets stay ready.
 const RELAY_TURNS: usize = 16;
+const RELAY_BULK: usize = 128 * 1024;
+const RELAY_SLICE: u64 = 1024 * 1024;
+
+// One reusable buffer per worker and size class. A backpressured writer
+// keeps ownership of its outstanding bytes across polls, even on migration.
+// Bound active bulk leases to 16 MiB across the runtime. No task waits for one.
+static BULK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+thread_local! {
+    static BURST_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    static BULK_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
 
 #[derive(PartialEq)]
 enum RelayPhase {
@@ -142,6 +153,8 @@ enum RelayPhase {
 
 struct RelayDirection {
     buf: Vec<u8>,
+    burst: bool,
+    lease: Option<tokio::sync::SemaphorePermit<'static>>,
     pos: usize,
     cap: usize,
     total: u64,
@@ -153,6 +166,8 @@ impl RelayDirection {
     fn new() -> Self {
         Self {
             buf: vec![0; RELAY_START],
+            burst: false,
+            lease: None,
             pos: 0,
             cap: 0,
             total: 0,
@@ -162,16 +177,47 @@ impl RelayDirection {
     }
 
     fn grow_if_needed(&mut self) {
-        // Length doubles as the one-way growth flag. Never resize a partially
-        // written chunk, and never grow the idle direction of a busy tunnel.
-        if self.buf.len() == RELAY_START && self.pos == self.cap
-            && (self.cap == RELAY_START || self.total >= RELAY_GROW_AFTER)
-        {
+        if self.pos != self.cap { return; }
+        if self.buf.len() == RELAY_START && (self.cap == RELAY_START || self.total >= RELAY_GROW_AFTER) {
+            self.burst = true;
+            self.buf = BURST_BUF.take();
             self.buf.resize(RELAY_GROW, 0);
         }
     }
 
     fn poll<R, W>(&mut self, cx: &mut Context<'_>, src: &mut R, dst: &mut W)
+        -> Poll<io::Result<u64>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if self.phase == RelayPhase::Done { return Poll::Ready(Ok(self.total)); }
+        if self.burst && self.buf.is_empty() && self.phase == RelayPhase::Copy {
+            if self.total >= RELAY_GROW_AFTER {
+                self.lease = BULK_SLOTS.try_acquire().ok();
+            }
+            if self.lease.is_some() {
+                self.buf = BULK_BUF.take();
+                self.buf.resize(RELAY_BULK, 0);
+            } else {
+                self.buf = BURST_BUF.take();
+                self.buf.resize(RELAY_GROW, 0);
+            }
+        }
+        let result = self.poll_chunk(cx, src, dst);
+        if self.burst && self.pos == self.cap && !self.buf.is_empty() {
+            self.pos = 0;
+            self.cap = 0;
+            if self.lease.take().is_some() {
+                BULK_BUF.set(std::mem::take(&mut self.buf));
+            } else {
+                BURST_BUF.set(std::mem::take(&mut self.buf));
+            }
+        }
+        result
+    }
+
+    fn poll_chunk<R, W>(&mut self, cx: &mut Context<'_>, src: &mut R, dst: &mut W)
         -> Poll<io::Result<u64>>
     where
         R: AsyncRead + Unpin,
@@ -186,6 +232,7 @@ impl RelayDirection {
                 }
             };
         }
+        let start = self.total;
         for _ in 0..RELAY_TURNS {
             match self.phase {
                 RelayPhase::Done => return Poll::Ready(Ok(self.total)),
@@ -227,6 +274,7 @@ impl RelayDirection {
                     self.pos += n;
                     self.total += n as u64;
                     self.dirty = true;
+                    if self.total - start >= RELAY_SLICE { break; }
                 }
             }
         }
@@ -1040,6 +1088,31 @@ mod relay_tests {
         let (mut a, mut b) = (flaky(), flaky());
         assert_eq!(relay(&mut a, &mut b).await.unwrap(), (3, 3));
         for side in [a, b] { assert_eq!((side.read, side.write, side.flush, side.close), (3,3,2,2)); }
+    }
+
+    #[tokio::test]
+    async fn relay_recycles_only_drained_buffers() {
+        let mut d = RelayDirection::new();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (mut src, mut peer) = duplex(RELAY_GROW);
+        peer.write_all(&vec![7; RELAY_GROW]).await.unwrap();
+        assert!(d.poll(&mut cx, &mut src, &mut tokio::io::sink()).is_pending());
+        assert!(d.buf.is_empty());
+        d.total = RELAY_GROW_AFTER;
+        peer.write_all(b"hello").await.unwrap();
+        let (mut writer, mut receiver) = duplex(2);
+        assert!(d.poll(&mut cx, &mut src, &mut writer).is_pending());
+        assert_eq!(&d.buf[d.pos..d.cap], b"llo");
+        assert!(d.lease.is_some());
+        let mut result = [0; 5];
+        receiver.read_exact(&mut result[..2]).await.unwrap();
+        assert!(d.poll(&mut cx, &mut src, &mut writer).is_pending());
+        receiver.read_exact(&mut result[2..4]).await.unwrap();
+        assert!(d.poll(&mut cx, &mut src, &mut writer).is_pending());
+        receiver.read_exact(&mut result[4..]).await.unwrap();
+        assert_eq!(&result, b"hello");
+        assert!(d.buf.is_empty() && d.lease.is_none());
+        assert_eq!(d.total, RELAY_GROW_AFTER + 5);
     }
 
     #[tokio::test]

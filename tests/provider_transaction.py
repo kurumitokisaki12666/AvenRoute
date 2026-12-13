@@ -114,8 +114,11 @@ def semantic_checks(root, url):
                 assert status == (204 if ok else 400), (case, strict, status, data)
                 rejected(port)
                 if ok:
-                    with live(cfg) as (fresh, _):
+                    warnings = request()[1]["warnings"]
+                    assert any("block" in w and "trying last cached provider" in w for w in warnings)
+                    with live(cfg) as (fresh, get):
                         rejected(fresh)
+                        assert any("trying last cached provider" in w for w in get()[1]["warnings"])
                 else:
                     proc = subprocess.run([EXE, cfg], capture_output=True, env=ENV, timeout=10)
                     assert proc.returncode and b"block" in proc.stderr, proc
@@ -133,6 +136,17 @@ def semantic_checks(root, url):
     with live(cfg) as (port, request):
         rejected(port)
         assert any("block" in w and "IP-CIDR" in w for w in request()[1]["warnings"])
+    (root / "directory.cache").mkdir()
+    cfg.write_text(prefix + f"{{type: http, url: '{url}/rules', path: directory.cache, behavior: domain}}\n" + rules)
+    with live(cfg) as (_, request):
+        for reload in (False, True):
+            if reload:
+                assert request(True)[0] == 204
+            warnings = request()[1]["warnings"]
+            assert any("block" in w and "cache staging failed" in w and "stale" in w for w in warnings)
+        cfg.write_text(OLD)
+        assert request(True)[0] == 204 and not request()[1]["warnings"]
+    print("PASS cache warning visible on startup and reload, cleared on recovery")
     print("PASS malformed domain, regex, nested set, port and mixed-validity CIDR")
 
 

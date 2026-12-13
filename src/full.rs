@@ -314,7 +314,10 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     #[cfg(windows)]
     let prepared_tun = tun_enabled.then(|| tun::WindowsTun::open(&cfg.tun)).transpose()?;
 
-    providers.caches.publish();
+    for warning in providers.caches.publish() {
+        eprintln!("[warn] {warning}");
+        all_warnings.push(warning);
+    }
     println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
     if let Some(l) = &socks_listener {
         println!("SOCKS5 {}", l.local_addr()?);

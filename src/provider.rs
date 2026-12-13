@@ -85,6 +85,7 @@ pub(crate) fn read_bounded_text(path: &Path, limit: usize) -> io::Result<String>
 // Only a successfully published policy may replace its offline cache.
 // Failed validation, cancellation and deadline expiry all drop the staged file.
 struct StagedCache {
+    source: String,
     tmp: PathBuf,
     path: PathBuf,
 }
@@ -101,13 +102,16 @@ impl Drop for StagedCache {
 pub(crate) struct CacheBatch(Vec<StagedCache>);
 
 impl CacheBatch {
-    pub(crate) fn publish(self) {
+    pub(crate) fn publish(self) -> Vec<String> {
+        let mut warnings = Vec::new();
         for mut file in self.0 {
             match fs::rename(&file.tmp, &file.path) {
                 Ok(()) => file.tmp.clear(),
-                Err(e) => eprintln!("[warn] provider cache update failed: {e}"),
+                Err(e) => warnings.push(format!(
+                    "{} cache update failed: {e}. Offline restart may use stale data", file.source)),
             }
         }
+        warnings
     }
 }
 
@@ -122,7 +126,7 @@ fn stage_cache(path:&Path, bytes:&[u8])->io::Result<StagedCache> {
         options.mode(0o600);
     }
     let mut file=options.open(&tmp)?;
-    let staged = StagedCache { tmp, path: path.to_owned() };
+    let staged = StagedCache { source: String::new(), tmp, path: path.to_owned() };
     let result = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     result?;
@@ -210,7 +214,7 @@ pub(crate) async fn load_all_with_work(
         Nodes(Vec<ProxyConfig>, Vec<String>),
         Rules(Vec<RawRule>),
     }
-    type Load<'a> = (&'static str, &'a str, io::Result<(Batch, Option<StagedCache>)>);
+    type Load<'a> = (&'static str, &'a str, io::Result<Fetched<Batch>>);
     let mut jobs: Vec<BoxFuture<'_, Load<'_>>> = Vec::new();
     let client = &client;
     for (name, cfg) in proxy_providers {
@@ -257,9 +261,15 @@ pub(crate) async fn load_all_with_work(
     let mut caches = CacheBatch::default();
     let mut results = stream::iter(jobs).buffered(if work.check_only { 4 } else { 1 });
     while let Some((kind, name, result)) = results.next().await {
-        match result.map(|(batch, cache)| {
-            caches.0.extend(cache);
-            batch
+        let before = warnings.len();
+        let mut diagnostic = None;
+        match result.map(|fetched| {
+            if let Some(mut cache) = fetched.cache {
+                cache.source = format!("{kind} `{name}`");
+                caches.0.push(cache);
+            }
+            diagnostic = fetched.diagnostic;
+            fetched.value
         }) {
             Ok(Batch::Nodes(nodes, skipped)) => {
                 warnings.extend(skipped.into_iter().map(|label|
@@ -276,7 +286,11 @@ pub(crate) async fn load_all_with_work(
                 warnings.push(format!("{kind} `{name}` load or parse error: {err}"));
             }
         }
-        if strict && let Some(warning) = warnings.first() { return Err(strict_policy_error(warning)); }
+        if strict && let Some(warning) = warnings.get(before) { return Err(strict_policy_error(warning)); }
+        // Operational cache notices do not invalidate a verified policy.
+        if let Some(message) = diagnostic {
+            warnings.push(format!("{kind} `{name}`: {message}"));
+        }
     }
 
     Ok(LoadedProviders {
@@ -291,10 +305,16 @@ fn text(bytes:&[u8])->io::Result<&str>{
     std::str::from_utf8(bytes).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))
 }
 
+struct Fetched<T> {
+    value: T,
+    cache: Option<StagedCache>,
+    diagnostic: Option<String>,
+}
+
 async fn fetch_provider_content<T:Send+'static>(
     client:&reqwest::Client, kind:&str,url:Option<&str>,(path,base):(Option<&str>,Option<&Path>),
     work:&BlockingWork, fallback_on_parse_error:bool, parse:impl Fn(&[u8])->io::Result<T>+Send+'static
-)->io::Result<(T, Option<StagedCache>)>{
+)->io::Result<Fetched<T>>{
     let cache=path.map(|p|resolve_path(p,base));
     let remote=if work.offline && kind.eq_ignore_ascii_case("http") {
         None
@@ -308,32 +328,39 @@ async fn fetch_provider_content<T:Send+'static>(
     else{return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsupported provider type"))};
     let check_only = work.check_only;
     work.run(move||{
+        let mut diagnostic = None;
         if let Some(download)=remote{
             let downloaded = download.is_ok();
             match download.and_then(|bytes|Ok((parse(&bytes)?,bytes))){
                 Ok((value,bytes))=>{
                     let staged = cache.filter(|_| !check_only).and_then(|path| {
                         stage_cache(&path, &bytes).inspect_err(|e| {
-                            eprintln!("[warn] provider cache staging failed: {e}");
+                            diagnostic = Some(format!(
+                                "provider cache staging failed: {e}. Offline restart may use stale data"));
                         }).ok()
                     });
-                    return Ok((value, staged))
+                    return Ok(Fetched { value, cache: staged, diagnostic })
                 }
                 Err(e)=>{
                     if downloaded && !fallback_on_parse_error { return Err(e); }
                     if !cache.as_ref().is_some_and(|p|p.is_file()){return Err(e)}
-                    eprintln!("[warn] {e}; trying last cached provider");
+                    diagnostic = Some(format!("{e}; trying last cached provider"));
                 }
             }
         }
         let path=cache.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"file provider missing path"))?;
-        parse(&read_bounded_file(&path,MAX_PROVIDER_BYTES)?).map(|value| (value, None))
+        let result = read_bounded_file(&path,MAX_PROVIDER_BYTES).and_then(|data| parse(&data));
+        match (result, diagnostic) {
+            (Ok(value), diagnostic) => Ok(Fetched { value, cache: None, diagnostic }),
+            (Err(e), Some(reason)) => Err(io::Error::new(e.kind(), format!("{reason}: {e}"))),
+            (Err(e), None) => Err(e),
+        }
     }).await
 }
 
 async fn read_provider_response(mut response: reqwest::Response) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| io::Error::other(e.without_url()))? {
         if chunk.len() > MAX_PROVIDER_BYTES - bytes.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP provider exceeds 16 MiB"));
         }

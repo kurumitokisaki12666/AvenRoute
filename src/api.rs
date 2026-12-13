@@ -304,16 +304,14 @@ async fn handle_client(
                 .await;
                 let reply = match result {
                     _ if Instant::now() >= deadline => (504, Some("config reload timed out".to_owned())),
-                    Ok(Ok(PendingPolicy { router, format: fmt, warnings: warns, caches })) => {
+                    Ok(Ok(PendingPolicy { router, format: fmt, warnings: mut warns, caches })) => {
                         // No cache writes from a timed-out parse can become visible.
                         // Publish only after the router swap, under the reload permit.
                         *state.router.write().map_err(|_| io::Error::other("router unavailable"))? = router;
                         state.health_check_reload.notify_one();
-                        if let Err(err) = work.run(move || {
-                            caches.publish();
-                            Ok(())
-                        }).await {
-                            eprintln!("[warn] provider cache publish: {err}");
+                        match work.run(move || Ok(caches.publish())).await {
+                            Ok(messages) => warns.extend(messages),
+                            Err(err) => warns.push(format!("provider cache publish: {err}")),
                         }
                         if let Ok(mut f) = state.source_format.write() {
                             *f = fmt;

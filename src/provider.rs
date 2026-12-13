@@ -11,7 +11,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::config::{ProxyConfig, ProxyProviderConfig, RawRule, RuleProviderConfig, strict_policy_error};
 use crate::route::allows_no_resolve;
 
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PROVIDER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
@@ -149,12 +150,17 @@ pub struct LoadedProviders {
 impl LoadedProviders {
     // Test presence before policy deduplication: two valid sources may name
     // the same node. A working rule list cannot replace missing proxy nodes.
-    pub(crate) fn require_available(&self, cfg: &crate::config::AppConfig) -> io::Result<()> {
+    pub(crate) fn require_available(&self, cfg: &crate::config::AppConfig, check_only: bool) -> io::Result<()> {
         let mut missing = Vec::new();
         if !cfg.proxy_providers.is_empty() && self.proxy_sets.values().all(Vec::is_empty) {
             missing.push("proxy-providers");
         }
-        if !cfg.rule_providers.is_empty() && self.rule_sets.values().all(Vec::is_empty) {
+        let all_rules_remote_http = !cfg.rule_providers.is_empty()
+            && cfg.rule_providers.values().all(|p| p.provider_type.eq_ignore_ascii_case("http"));
+        if !cfg.rule_providers.is_empty()
+            && self.rule_sets.values().all(Vec::is_empty)
+            && (check_only || cfg.strict_routing || !all_rules_remote_http)
+        {
             missing.push("rule-providers");
         }
         if missing.is_empty() {
@@ -198,6 +204,7 @@ pub(crate) async fn load_all_with_work(
     let client = work
         .run(|| {
             reqwest::Client::builder()
+                .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
                 .timeout(PROVIDER_TIMEOUT)
                 .user_agent(concat!("AvenRoute/", env!("CARGO_PKG_VERSION"), " (Mihomo/sing-box compatible)"))
                 .build()
@@ -259,7 +266,7 @@ pub(crate) async fn load_all_with_work(
     // Check mode never writes caches. Keep runtime writes serialized, including
     // when different providers intentionally share a cache path.
     let mut caches = CacheBatch::default();
-    let mut results = stream::iter(jobs).buffered(if work.check_only { 4 } else { 1 });
+    let mut results = stream::iter(jobs).buffered(if work.check_only { 4 } else { 8 });
     while let Some((kind, name, result)) = results.next().await {
         let before = warnings.len();
         let mut diagnostic = None;

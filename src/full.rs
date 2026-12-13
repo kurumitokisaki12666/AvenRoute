@@ -168,6 +168,10 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     }
 
     // Load providers (proxy-providers & rule-providers)
+    let provider_total = cfg.proxy_providers.len() + cfg.rule_providers.len();
+    if provider_total > 0 {
+        eprintln!("[info] loading {provider_total} providers...");
+    }
     let mut providers = provider::load_all_providers(
         &cfg.proxy_providers,
         &cfg.rule_providers,
@@ -177,7 +181,10 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         offline,
     )
     .await?;
-    providers.require_available(&cfg)?;
+    providers.require_available(&cfg, check_only)?;
+    if provider_total > 0 {
+        eprintln!("[info] providers ready");
+    }
     let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
     for warning in &policy_warnings {
         eprintln!("[warn] {warning}");
@@ -316,7 +323,12 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
 
     // Get a usable Wintun session before announcing listener readiness.
     #[cfg(windows)]
-    let prepared_tun = tun_enabled.then(|| tun::WindowsTun::open(&cfg.tun)).transpose()?;
+    let prepared_tun = if tun_enabled {
+        eprintln!("[info] opening Windows TUN...");
+        Some(tun::WindowsTun::open(&cfg.tun)?)
+    } else {
+        None
+    };
 
     for warning in providers.caches.publish() {
         eprintln!("[warn] {warning}");

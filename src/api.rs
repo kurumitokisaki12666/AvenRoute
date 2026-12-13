@@ -463,7 +463,7 @@ async fn reload_router_from_path(
     )
     .await?;
     // Keep the running policy when a refresh loses a whole provider class.
-    providers.require_available(&cfg)?;
+    providers.require_available(&cfg, true)?;
     let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
     cfg.warnings.extend(policy_warnings);
     // Reload replaces the routing policy, not the live adapter or OS routes.

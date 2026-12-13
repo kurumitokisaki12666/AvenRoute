@@ -46,6 +46,7 @@ def receive(s, mib):
         assert data
         remaining -= len(data)
         digest.update(data)
+    assert s.recv(1) == b"", "unexpected TCP bytes after payload"
     return digest.digest()
 
 
@@ -55,6 +56,7 @@ CHUNK = bytes(range(256)) * 4096
 def send(s, mib):
     for _ in range(mib):
         s.sendall(CHUNK)
+    s.shutdown(socket.SHUT_WR)
 
 
 def bench(exe, cfg, listener, memory):
@@ -80,6 +82,8 @@ def bench(exe, cfg, listener, memory):
                     digest.update(CHUNK)
                 with ExitStack() as stack:
                     c, s = connect(stack, port, listener)
+                    c.settimeout(60)
+                    s.settimeout(60)
                     start = time.perf_counter()
                     readers = [pool.submit(receive, s, mib)]
                     writers = [pool.submit(send, c, mib)]

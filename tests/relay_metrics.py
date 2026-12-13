@@ -109,7 +109,7 @@ class Transfer:
                     digest.update(block)
                 self.hashes[size, seed] = digest.hexdigest()
 
-    def run(self, port, listener, direction, size):
+    def run(self, port, listener, direction, size, *, direct):
         with ExitStack() as stack:
             c, s = connect(stack, port, listener)
             for sock in (c, s):
@@ -127,6 +127,8 @@ class Transfer:
                 src.sendall(first)
                 for block in blocks:
                     src.sendall(block)
+                if direct:
+                    src.shutdown(socket.SHUT_WR)
 
             def read(dst, buf):
                 gate.wait()
@@ -144,6 +146,10 @@ class Transfer:
                     writer.result()
                     assert reader.result() == size * MIB
                 elapsed = time.perf_counter() - started[0]
+            if direct:
+                for i in indices:
+                    dst = s if i == 0 else c
+                    assert dst.recv(1) == b"", "unexpected TCP bytes after payload"
             verified = []
             for _, _, buf, seed in work:
                 digest = hashlib.sha256(buf).hexdigest()
@@ -208,9 +214,9 @@ def run(args, cfg, listener):
                             for kib in (1, 64, 1024):
                                 record(f"{kib}KiB_ms", small(port, listener, kib*1024, sender))
                     else:
-                        transfer.run(port, listener, "both", min(16, args.mib))
+                        transfer.run(port, listener, "both", min(16, args.mib), direct=args.mode == "direct")
                         for direction in ("up", "down", "both"):
-                            speed, hashes = transfer.run(port, listener, direction, args.mib)
+                            speed, hashes = transfer.run(port, listener, direction, args.mib, direct=args.mode == "direct")
                             record(direction, [speed], size_bytes=args.mib*MIB, sha256=hashes)
                     assert proc.poll() is None
     for (exe, metric), values in results.items():

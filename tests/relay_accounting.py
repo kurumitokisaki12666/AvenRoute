@@ -50,38 +50,43 @@ def launch(cfg):
 
 
 def listener(stack):
-    sock=stack.enter_context(socket.socket())
-    sock.bind(('127.0.0.1',0))
+    sock = stack.enter_context(socket.socket())
+    sock.bind(("127.0.0.1", 0))
     sock.listen()
     sock.settimeout(4)
     return sock
+
 
 with tempfile.TemporaryDirectory() as tmp:
     cfg = Path(tmp) / "main.yaml"
     cfg.write_text(BASE + "rules: ['MATCH,DIRECT']\n")
     with launch(cfg) as (port, api):
         def totals():
-            status, snap = api('GET', '/connections')
+            status, snap = api("GET", "/connections")
             assert status == 200
-            return (snap['uploadTotal'],snap['downloadTotal'],len(snap['connections']))
-        for how in ('normal','cancel','reset'):
+            return snap["uploadTotal"], snap["downloadTotal"], len(snap["connections"])
+
+        for how in ("normal", "cancel", "reset"):
             with ExitStack() as stack:
-                client,server=connect(stack,port,listener(stack))
-                payload=bytes(range(256))*256
-                before=totals()
+                client, server = connect(stack, port, listener(stack))
+                payload = bytes(range(256)) * 256
+                before = totals()
                 client.sendall(payload)
-                assert receive(server,len(payload))==payload
+                assert receive(server, len(payload)) == payload
                 server.sendall(payload[::-1])
-                assert receive(client,len(payload))==payload[::-1]
-                active=totals()
-                if how=='normal':
-                    client.shutdown(socket.SHUT_WR); assert server.recv(1)==b''
-                    server.shutdown(socket.SHUT_WR); assert client.recv(1)==b''
-                elif how=='cancel':
-                    assert api('DELETE','/connections')[0]==204
-                    assert client.recv(1)==b''
+                assert receive(client, len(payload)) == payload[::-1]
+                active = totals()
+                if how == "normal":
+                    client.shutdown(socket.SHUT_WR)
+                    assert server.recv(1) == b""
+                    server.shutdown(socket.SHUT_WR)
+                    assert client.recv(1) == b""
+                elif how == "cancel":
+                    assert api("DELETE", "/connections")[0] == 204
+                    assert client.recv(1) == b""
                 else:
-                    client.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack('HH' if os.name == 'nt' else 'ii',1,0))
+                    linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
+                    client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
                     client.close()
             want = (before[0] + len(payload), before[1] + len(payload), 0)
             deadline = time.monotonic() + 4

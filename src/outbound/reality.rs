@@ -552,11 +552,7 @@ fn build_reality_client_hello(
 ) -> io::Result<(Vec<u8>, [u8; 32])> {
     let chrome = match fingerprint.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         None | Some("" | "auto" | "native") => false,
-        Some(
-            "chrome" | "chrome102" | "random" | "randomized" | "firefox" | "safari" | "edge"
-            | "ios" | "android" | "qq" | "360",
-        ) => true,
-        Some(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported REALITY client-fingerprint")),
+        Some(_) => true,
     };
     let defaults = ["h2".to_owned(), "http/1.1".to_owned()];
     let alpn = if chrome && alpn.is_empty() { &defaults[..] } else { alpn };

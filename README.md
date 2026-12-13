@@ -8,7 +8,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE) ![Rust](https://img.shields.io/badge/Rust-DEA584) [![Release](https://img.shields.io/github/v/release/kurumitokisaki12666/AvenRoute)](https://github.com/kurumitokisaki12666/AvenRoute/releases)
 </div>
 
-AvenRoute is a Rust-native proxy core. It imports **Mihomo (Clash Meta) YAML** profiles directly, speaks the mainstream proxy protocols with pure-Rust implementations, routes by domain, IP, GeoIP and rule sets, and exposes a Clash-compatible External Controller API for GUI clients such as [Kazenlo](https://github.com/kurumiZafkiel12/Kazenlo).
+AvenRoute is a Rust-native proxy core. It imports **Mihomo (Clash Meta) YAML** profiles directly, speaks the mainstream proxy protocols with pure-Rust implementations, routes by domain, IP, GeoIP and rule sets, and exposes a Clash-compatible External Controller API for GUI clients such as [Kazenlo](https://github.com/kurumitokisaki12666/Kazenlo).
 
 It also runs on small hardware: the OpenWrt build targets `mipsel_24kc` routers with a reduced feature set (see [OPENWRT.md](OPENWRT.md), 中文安装、配置和回滚说明).
 
@@ -34,7 +34,7 @@ Prebuilt packages are on the [Releases page](https://github.com/kurumitokisaki12
 
 > **Unsigned Windows executable.** Version 0.3.2 has no Authenticode signature. Windows may report an unknown publisher. Use the official GitHub release, compare SHA-256 before use and keep security checks enabled. The checksum verifies the downloaded bytes against the published file. It does not authenticate a publisher. Leave pinned client binaries in place.
 
-If you want a graphical client instead of the bare core, use [Kazenlo](https://github.com/kurumiZafkiel12/Kazenlo), the Windows desktop controller built around AvenRoute.
+If you want a graphical client instead of the bare core, use [Kazenlo](https://github.com/kurumitokisaki12666/Kazenlo), the Windows desktop controller built around AvenRoute.
 
 ## Validate before startup (full build)
 

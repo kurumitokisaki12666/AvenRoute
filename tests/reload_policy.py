@@ -104,5 +104,65 @@ def run(exe, root):
         proc.wait(timeout=5)
 
 
+def authenticated_reload(exe, root):
+    from base64 import b64encode
+    from smoke import receive
+
+    base = "mixed-port: 0\nexternal-controller: 127.0.0.1:0\nrules: ['MATCH,DIRECT']\n"
+    credentials = "authentication: ['user:local:test']\n"
+    cfg = root / "auth.yaml"
+    active = base + credentials
+    cfg.write_text(active)
+    proc = subprocess.Popen([exe, cfg], stdout=subprocess.PIPE, text=True)
+    try:
+        mixed = int(next(x for x in proc.stdout if x.startswith("MIXED ")).rsplit(":", 1)[1])
+        api = int(next(x for x in proc.stdout if x.startswith("API ")).rsplit(":", 1)[1])
+        for content, expected in [(base, 400), (active.replace("local:test", "new-marker"), 400),
+                                  (active + "secret: new-marker\n", 400),
+                                  (base + "authentication: ['new-marker']\n", 400),
+                                  (active, 204)]:
+            cfg.write_text(content)
+            con = http.client.HTTPConnection("127.0.0.1", api, timeout=5)
+            try:
+                con.request("PUT", "/configs", json.dumps({"path": str(cfg)}))
+                resp = con.getresponse()
+                data = resp.read()
+                assert resp.status == expected, resp.status
+                assert b"new-marker" not in data and b"local:test" not in data
+            finally:
+                con.close()
+            with socket.create_connection(("127.0.0.1", mixed), 5) as client:
+                client.sendall(b"\x05\x01\x00")
+                assert receive(client, 2) == b"\x05\xff"
+        with socket.create_connection(("127.0.0.1", mixed), 5) as client:
+            client.sendall(b"\x05\x01\x02")
+            assert receive(client, 2) == b"\x05\x02"
+            client.sendall(b"\x01\x04user\x0alocal:test")
+            assert receive(client, 2) == b"\x01\x00"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            addr = f"127.0.0.1:{listener.getsockname()[1]}"
+            for authorized in [False, True]:
+                with socket.create_connection(("127.0.0.1", mixed), 5) as client:
+                    headers = f"CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n".encode()
+                    if authorized:
+                        headers += b"Proxy-Authorization: Basic " + b64encode(b"user:local:test") + b"\r\n"
+                    client.sendall(headers + b"\r\n")
+                    code = client.makefile("rb").readline().split()[1]
+                    assert code == (b"200" if authorized else b"407"), code
+                    if authorized:
+                        with listener.accept()[0] as peer:
+                            peer.settimeout(5)
+                            client.sendall(b"ok")
+                            assert receive(peer, 2) == b"ok"
+        print("PASS SOCKS5 + HTTP authentication retained after rejected changes, no value echoed")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     run(sys.argv[1], Path(tmp))
+    authenticated_reload(sys.argv[1], Path(tmp))

@@ -19,6 +19,10 @@
 
 ### Security fixes
 
+- Reject malformed inbound authentication instead of dropping it and echoing
+  submitted credentials. Match SOCKS5 credentials byte for byte. Changing
+  authentication or the controller secret requires a restart.
+
 - Prevent custom nodes and groups from overriding the built-in DIRECT, REJECT or
   PASS targets. 0.1.9 allowed a node called DIRECT to divert direct traffic.
 - Keep Fake-IP addresses for 300 seconds after last use while advertising a 60-second TTL.

@@ -503,8 +503,8 @@ struct MihomoYamlConfig {
     external_controller: Option<String>,
     #[serde(default)]
     secret: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    authentication: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_authentication")]
+    authentication: Vec<AuthCredential>,
     #[serde(default, rename = "mmdb-path")]
     mmdb_path: Option<String>,
     #[serde(default, rename = "geosite-path", alias = "geodata-path")]
@@ -665,6 +665,24 @@ pub(crate) fn parse_proxy_item(idx: usize, item: &serde_yaml::Value) -> Result<P
     })
 }
 
+fn deserialize_authentication<'de, D>(deserializer: D) -> Result<Vec<AuthCredential>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Never include a submitted value in an error sent to stderr or the API.
+    let entries = Vec::<String>::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom("authentication must be a list of username:password strings")
+    })?;
+    entries.into_iter().enumerate().map(|(idx, entry)| {
+        let (user, pass) = entry.split_once(':')
+            .filter(|(u, p)| !u.trim().is_empty() && !p.trim().is_empty())
+            .ok_or_else(|| serde::de::Error::custom(format!(
+                "invalid authentication entry #{}: expected nonblank username:password", idx + 1
+            )))?;
+        Ok(AuthCredential { username: user.to_owned(), password: pass.to_owned() })
+    }).collect()
+}
+
 fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     if content.trim_start().starts_with('[') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "YAML root must be a mapping"));
@@ -739,18 +757,6 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         _ => None,
     };
 
-    let mut authentication = Vec::new();
-    for entry in &yaml.authentication {
-        if let Some((user, pass)) = entry.split_once(':') {
-            authentication.push(AuthCredential {
-                username: user.to_owned(),
-                password: pass.to_owned(),
-            });
-        } else {
-            warnings.push(format!("ignored malformed authentication entry `{entry}`"));
-        }
-    }
-
     let mut proxies = Vec::new();
     for (idx, item) in yaml.proxies.into_iter().enumerate() {
         match parse_proxy_item(idx, &item) {
@@ -804,7 +810,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         max_connections: yaml.max_connections.unwrap_or(1024),
         external_controller,
         secret: yaml.secret.filter(|s| !s.is_empty()),
-        authentication,
+        authentication: yaml.authentication,
         mmdb_path: yaml.mmdb_path,
         dns: yaml.dns,
         tun: yaml.tun,
@@ -1254,6 +1260,19 @@ mod name_tests {
                 assert!(err.to_string().contains(reason), "{name}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn malformed_authentication_fails_without_echoing_values() {
+        for value in ["null", "sensitive", "['sensitive']", "[':sensitive']", "['sensitive: ']",
+                      "['ok:yes', 'sensitive']", "[{user: sensitive}]"] {
+            let error = parse_mihomo_yaml(&format!("mixed-port: 0\nauthentication: {value}"))
+                .expect_err("invalid authentication must not disable access control").to_string();
+            assert!(error.contains("authentication") && !error.contains("sensitive"), "{error}");
+        }
+        let cfg = parse_mihomo_yaml("authentication: ['test:a:b']").unwrap();
+        assert_eq!(cfg.authentication[0].password, "a:b");
+        assert!(parse_mihomo_yaml("authentication: []").unwrap().authentication.is_empty());
     }
 
     #[test]

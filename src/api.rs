@@ -29,6 +29,7 @@ pub struct ApiState {
     pub health_check_reload: Arc<tokio::sync::Notify>,
     pub tracker: Arc<ConnectionTracker>,
     pub secret: Option<String>,
+    pub authentication: Arc<[crate::config::AuthCredential]>,
     pub allow_lan: bool,
     pub mixed_port: u16,
     pub socks_port: u16,
@@ -42,6 +43,12 @@ pub struct ApiState {
 
 impl ApiState {
     fn warn_restart_changes(&self, cfg: &mut AppConfig) -> io::Result<()> {
+        // The listeners own immutable credentials. A 204 here could leave a
+        // previously anonymous listener running after an apparent auth change.
+        if cfg.secret != self.secret || cfg.authentication.as_slice() != self.authentication.as_ref() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "authentication or controller secret change requires a restart"));
+        }
         let requested = [cfg.mixed, cfg.socks5, cfg.http_connect, cfg.redir,
             cfg.external_controller, crate::dns::listener_addr(&cfg.dns)?];
         let labels = ["mixed-port", "socks-port", "port", "redir-port", "external-controller", "dns.listen"];
@@ -757,6 +764,7 @@ mod tests {
             health_check_reload: Arc::new(tokio::sync::Notify::new()),
             tracker: Arc::new(ConnectionTracker::new()),
             secret: None,
+            authentication: Arc::from([]),
             allow_lan: false,
             mixed_port: 0,
             socks_port: 0,

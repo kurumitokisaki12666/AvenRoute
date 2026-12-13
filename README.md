@@ -79,6 +79,13 @@ rule for the desired fallback.
 direct route in 0.1.9. All modes reject `DIRECT`, `REJECT` and `PASS` as custom
 names regardless of case. Empty names, outer whitespace and commas are invalid.
 
+For SOCKS5 and HTTP authentication, supply a list of nonblank
+`username:password` strings. Omit `authentication` or use `[]` only to allow
+anonymous access. A malformed entry fails validation even in compatibility
+mode. Restart the process to change this list or the controller secret.
+A policy reload with different credentials returns HTTP 400 and retains the
+old configuration.
+
 On reload, a 204 acknowledges the policy swap. Check `GET /configs` for warnings
 and the running TUN state. Restart for listener, adapter and capture route changes.
 Changing the Fake-IP range or mode requires a restart and rejects the reload.

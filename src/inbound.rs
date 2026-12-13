@@ -302,11 +302,9 @@ async fn read_socks5(client: &mut Client, auth: &[AuthCredential]) -> Result<Soc
         let mut pbuf = vec![0u8; plen];
         client.read_exact(&mut pbuf).await?;
 
-        let user = String::from_utf8_lossy(&ubuf);
-        let pass = String::from_utf8_lossy(&pbuf);
-        let valid = auth
-            .iter()
-            .any(|cred| cred.username == user && cred.password == pass);
+        let valid = auth.iter().any(|cred| {
+            cred.username.as_bytes() == ubuf && cred.password.as_bytes() == pbuf
+        });
         if !valid {
             client.write_all(&[1, 1]).await?;
             return Err(io::Error::new(

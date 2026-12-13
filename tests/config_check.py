@@ -46,6 +46,9 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
     check("array","[]",False,"root")
     check("JSON array","[]",False,"root",".json")
     check("implicit inbound disabled", "mode: direct",False,"no inbound",launch=True)
+    for launch in (False, True):
+        check("malformed auth startup" if launch else "malformed auth check",
+              base+"authentication: ['not-for-logs']", False, "authentication", launch=launch)
     check("bad port","mixed-port: 99999",False,"65535")
     check("duplicate proxies",base+"strict-routing: true\n"+f"proxies: [{node},{node}]",False,"duplicate")
     check("compatible duplicate proxies",base+f"proxies: [{node},{node}]",True,"duplicate")

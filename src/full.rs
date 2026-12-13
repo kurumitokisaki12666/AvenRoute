@@ -390,6 +390,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
             health_check_reload,
             tracker: Arc::clone(&tracker),
             secret: cfg.secret,
+            authentication: auth,
             allow_lan: cfg.allow_lan,
             mixed_port,
             socks_port,

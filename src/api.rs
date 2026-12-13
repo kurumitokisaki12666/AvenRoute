@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::config::{AppConfig, RouteMode};
+use crate::config::{AppConfig, MAX_CONFIG_BYTES, RouteMode};
 use crate::geoip::GeoIpDb;
 use crate::inbound::ConnectionTracker;
 use crate::outbound::OutboundManager;
@@ -23,7 +23,6 @@ const MAX_API_CLIENTS: usize = 32;
 const API_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const API_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const API_RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct ApiState {
     pub router: Arc<RwLock<Arc<Router>>>,

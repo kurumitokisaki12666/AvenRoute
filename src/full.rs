@@ -134,7 +134,12 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         .and_then(|p| p.parent())
         .map(PathBuf::from);
     let source = match &config_path {
-        Some(path) => tokio::fs::read_to_string(path).await?,
+        Some(path) => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                provider::read_bounded_text(&path, config::MAX_CONFIG_BYTES)
+            }).await??
+        }
         None => EXAMPLE.to_owned(),
     };
 

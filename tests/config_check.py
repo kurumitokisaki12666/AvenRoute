@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
 
     def check(case, text, ok, marker="", suffix=".yaml", launch=False):
         file = root/("check"+suffix)
-        file.write_text(text)
+        file.write_bytes(text.encode("utf8"))
         args = [sys.argv[1], *([] if launch else ["--check"]), file]
         p = subprocess.run(args,timeout=10,capture_output=True,encoding="utf8")
         assert (p.returncode == 0) == ok, (case,p.stderr,p.stdout)
@@ -35,6 +35,12 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
     print("PASS flag is not a filename")
 
     check("busy ports are not bound",base,True)
+    limit = 8 * 1024 * 1024
+    at_limit = (base + "#").ljust(limit)
+    check("8 MiB config boundary", at_limit, True)
+    for launch in (False, True):
+        check("oversized startup" if launch else "oversized check",
+              at_limit + "x", False, "file exceeds 8388608 bytes", launch=launch)
     check("empty","",False,"no inbound")
     check("empty mapping","{}",False,"no inbound")
     check("array","[]",False,"root")

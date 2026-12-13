@@ -45,7 +45,9 @@ AvenRoute --check config.yaml --offline
 ```
 
 The full build compiles policy and checks for overlapping listeners without binding
-ports, opening Wintun or changing system routes. Exit 0 can include warnings. This
+ports, opening Wintun or changing system routes. Configuration files must be
+regular UTF-8 files no larger than 8 MiB, including at startup and reload.
+Keep large lists in providers. Exit 0 can include warnings. This
 does not confirm OS port availability or upstream reachability. Provide an inbound,
 an enabled DNS listener or TUN. Empty files no longer open port 7890 by default.
 

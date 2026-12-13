@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+- Apply the existing 8 MiB reload limit to startup and preflight in full builds.
+  Move larger inline lists to providers before upgrading.
+
 - Fail full-build preflight and policy reload if all configured proxy sources
   or all rule sources yield no usable entries. Preserve the active policy on
   failure. An empty downloaded rule list no longer replaces a good cache.

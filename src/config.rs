@@ -6,6 +6,9 @@ use std::path::Path;
 use ipnet::IpNet;
 use serde::Deserialize;
 
+/// Keep CLI preflight, initial startup and API policy reload on one limit.
+pub(crate) const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteMode {
     #[default]

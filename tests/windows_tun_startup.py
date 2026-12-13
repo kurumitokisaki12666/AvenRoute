@@ -47,6 +47,21 @@ rules:
   - MATCH,REJECT
 """, encoding="utf-8")
         require_failure(run(binary, cwd, config), b"wintun.dll not found next to AvenRoute.exe")
+        # Exercise policy checks only. Never attach an adapter on the CI host.
+        original = config.read_text(encoding="utf-8")
+        for prefixes in ("[]", "[203.0.113.0/24]", "[198.18.0.0/15]"):
+            config.write_text(original.replace("auto-route: false",
+                f"auto-route: true\n  route-address: {prefixes}"), encoding="utf-8")
+            result = subprocess.run([binary, "--check", "--offline", config],
+                                    cwd=cwd, capture_output=True, timeout=10)
+            if "198.18" in prefixes:
+                require_failure(result, b"TUN IPv4")
+                require_failure(run(binary, cwd, config), b"198.18.0.0/15")
+            else:
+                assert result.returncode == 0 and b"OK " in result.stdout, result
+                assert b"TUN-ROUTES" not in result.stdout, result
+        config.write_text(original, encoding="utf-8")
+        print("PASS: offline zero and explicit routes, conflict rejected before DLL access")
         # A similarly named file outside the portable directory must be ignored.
         (cwd / "wintun.dll").write_bytes(b"not a Wintun DLL")
         require_failure(run(binary, cwd, config), b"wintun.dll not found next to AvenRoute.exe")

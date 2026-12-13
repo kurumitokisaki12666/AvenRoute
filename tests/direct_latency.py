@@ -24,9 +24,11 @@ class DNS(socketserver.BaseRequestHandler):
         kind = int.from_bytes(data[-4:-2], "big")
         self.server.count[name, kind] += 1
         if name == "retry.test" and kind == 1:
-            time.sleep(0.2)
+            if self.server.stopping.wait(0.2):
+                return
         if self.server.slow or (name in ("dual.test", "guard.test", "tier.test") and kind == 28):
-            time.sleep(0.9)
+            if self.server.stopping.wait(0.9):
+                return
         response = bytearray(data)
         response[2:4] = b"\x81\x80"
         if name != "empty.test" and (kind == 1 or name in ("guard.test", "retry.test")):
@@ -76,10 +78,13 @@ def local_dns(port):
 
 def main(exe, baseline):
     with contextlib.ExitStack() as stack:
+        stopping = threading.Event()
+
         def serve(handler, slow=False):
             cls = socketserver.ThreadingTCPServer if handler == Echo else socketserver.ThreadingUDPServer
             server = stack.enter_context(cls(("127.0.0.1", 0), handler))
             server.count, server.slow = collections.Counter(), slow
+            server.stopping = stopping
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stack.callback(server.shutdown)
             return server, server.server_address[1]
@@ -89,6 +94,8 @@ def main(exe, baseline):
         slow, s = serve(DNS, True)
         other, o = serve(DNS)
         fallback, b = serve(DNS)
+        # Cancel delayed fixture replies before ExitStack closes UDP sockets.
+        stack.callback(stopping.set)
         path = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory())) / "test.yaml"
         path.write_text(f"""mixed-port: 0
 dns:
@@ -120,6 +127,8 @@ rules:
                 raw = local_dns(dns_port)
                 dual = request(port, dest, "dual.test")
                 peer = request(port, dest, "peer.test")
+                request(port, dest, "dual.test")
+                request(port, dest, "peer.test")
                 request(port, dest, "retry.test")
                 request(port, dest, "guard.test", 403)
                 request(port, dest, "tier.test", 403)
@@ -128,8 +137,6 @@ rules:
                 print("failed DNS queries A/AAAA:", counts, "off-policy queries:", sum(v for (name, k), v in other.count.items() if name != "tier.test"))
                 assert not fallback.count
                 assert other.count == {("tier.test", 1): 1, ("tier.test", 28): 1}, other.count
-                request(port, dest, "dual.test")
-                request(port, dest, "peer.test")
                 if not baseline:
                     assert raw < 0.65, raw
                     assert dual < 0.65 and peer < 0.65, (dual, peer)

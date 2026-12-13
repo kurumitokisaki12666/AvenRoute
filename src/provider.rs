@@ -217,7 +217,7 @@ pub(crate) async fn load_all_with_work(
         jobs.push(async move {
             let filter = cfg.filter.clone();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                cfg.path.as_deref(), base_dir, work, move |bytes| {
+                (cfg.path.as_deref(), base_dir), work, true, move |bytes| {
                     let (nodes, skipped) = parse_proxy_provider(text(bytes)?, filter.as_deref(), strict)?;
                     if nodes.is_empty() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "no nodes match filter"));
@@ -232,7 +232,7 @@ pub(crate) async fn load_all_with_work(
             let behavior = cfg.behavior.as_deref().unwrap_or("classical").to_ascii_lowercase();
             let format = cfg.format.as_deref().map(str::to_ascii_lowercase);
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                cfg.path.as_deref(), base_dir, work, move |bytes| {
+                (cfg.path.as_deref(), base_dir), work, !strict || format.as_deref() == Some("mrs"), move |bytes| {
                     if format.as_deref() == Some("mrs") {
                         let set = crate::mrs::Set::read(bytes, &behavior)?;
                         return Ok(Batch::Rules(vec![RawRule::Mrs(Arc::new(set))]));
@@ -243,11 +243,9 @@ pub(crate) async fn load_all_with_work(
                     }
                     let rules = if strict { parse_strict_rule_provider(text(bytes)?, &behavior, format.as_deref())? }
                         else { parse_rule_provider(text(bytes)?, &behavior) };
-                    // Treat empty responses like failed downloads before committing
-                    // a cache file, so an empty HTTP 200 cannot evict valid rules.
-                    if rules.is_empty() {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty rule payload"));
-                    }
+                    // Invalid text must never displace a working cache. Strict
+                    // mode checks the complete batch before accepting a refresh.
+                    crate::route::validate_rule_payload(&rules, strict)?;
                     Ok(Batch::Rules(rules))
                 }).await;
             ("rule-provider", name.as_str(), result)
@@ -271,7 +269,12 @@ pub(crate) async fn load_all_with_work(
             Ok(Batch::Rules(rules)) => { rule_sets.insert(name.to_owned(), rules); }
             Err(err) if work.offline => return Err(io::Error::new(err.kind(),
                 format!("offline: {kind} `{name}` requires a valid local file or cache ({err})"))),
-            Err(err) => warnings.push(format!("{kind} `{name}` load or parse error: {err}")),
+            Err(err) => {
+                if kind == "rule-provider" {
+                    rule_sets.insert(name.to_owned(), Vec::new());
+                }
+                warnings.push(format!("{kind} `{name}` load or parse error: {err}"));
+            }
         }
         if strict && let Some(warning) = warnings.first() { return Err(strict_policy_error(warning)); }
     }
@@ -289,8 +292,8 @@ fn text(bytes:&[u8])->io::Result<&str>{
 }
 
 async fn fetch_provider_content<T:Send+'static>(
-    client:&reqwest::Client, kind:&str,url:Option<&str>,path:Option<&str>,base:Option<&Path>,
-    work:&BlockingWork,parse:impl Fn(&[u8])->io::Result<T>+Send+'static
+    client:&reqwest::Client, kind:&str,url:Option<&str>,(path,base):(Option<&str>,Option<&Path>),
+    work:&BlockingWork, fallback_on_parse_error:bool, parse:impl Fn(&[u8])->io::Result<T>+Send+'static
 )->io::Result<(T, Option<StagedCache>)>{
     let cache=path.map(|p|resolve_path(p,base));
     let remote=if work.offline && kind.eq_ignore_ascii_case("http") {
@@ -306,6 +309,7 @@ async fn fetch_provider_content<T:Send+'static>(
     let check_only = work.check_only;
     work.run(move||{
         if let Some(download)=remote{
+            let downloaded = download.is_ok();
             match download.and_then(|bytes|Ok((parse(&bytes)?,bytes))){
                 Ok((value,bytes))=>{
                     let staged = cache.filter(|_| !check_only).and_then(|path| {
@@ -316,6 +320,7 @@ async fn fetch_provider_content<T:Send+'static>(
                     return Ok((value, staged))
                 }
                 Err(e)=>{
+                    if downloaded && !fallback_on_parse_error { return Err(e); }
                     if !cache.as_ref().is_some_and(|p|p.is_file()){return Err(e)}
                     eprintln!("[warn] {e}; trying last cached provider");
                 }

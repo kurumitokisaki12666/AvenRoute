@@ -23,7 +23,7 @@ RULES = b"payload: [fresh.example]\n"
 
 class Source(BaseHTTPRequestHandler):
     def do_GET(self):
-        data = {"/nodes": NODES, "/rules": RULES}[self.path]
+        data = {"/nodes": NODES, "/rules": RULES, "/bad": b"payload: [not-a-network]"}[self.path]
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -71,6 +71,69 @@ def verify_direct(port):
         assert receiver.recv(1) == b"x"
         receiver.sendall(b"y")
         assert sender.recv(1) == b"y"
+
+
+def rejected(port):
+    # Test the wire result, not just the rule summary or diagnostics.
+    with socket.create_connection(("127.0.0.1", port), timeout=4) as s:
+        s.sendall(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n")
+        assert s.makefile("rb").readline().split()[1] == b"403"
+
+
+def semantic_checks(root, url):
+    cfg, cache = root / "main.yaml", root / "good.cache"
+    good = b"payload: ['127.0.0.1/32']"
+    bad = root / "invalid.yaml"
+    bad.write_text("payload: [not-a-network]")
+    other = root / "other.yaml"
+    other.write_text("payload: [example.org]")
+    rules = "rules: ['RULE-SET,block,REJECT','MATCH,DIRECT']\n"
+    prefix = BASE + "rule-providers:\n  block: "
+    for strict in (False, True):
+        for case in ("file", "http", "cached", "invalid_cache", "two_sources"):
+            cache.write_bytes(good)
+            cfg.write_text(prefix + "{type: file, path: good.cache, behavior: ipcidr}\n" + rules)
+            with live(cfg) as (port, request):
+                rejected(port)
+                if case == "http":
+                    cache.unlink()
+                if case == "invalid_cache":
+                    cache.write_bytes(bad.read_bytes())
+                prior = cache.read_bytes() if cache.exists() else None
+                if case in ("file", "two_sources"):
+                    spec = "{type: file, path: invalid.yaml, behavior: ipcidr}\n"
+                else:
+                    spec = f"{{type: http, url: '{url}/bad', path: good.cache, behavior: ipcidr}}\n"
+                if case == "two_sources":
+                    spec += "  other: {type: file, path: other.yaml, behavior: domain}\n"
+                cfg.write_text(prefix + spec + rules + f"strict-routing: {str(strict).lower()}\n")
+                ok = case == "cached" and not strict
+                check = subprocess.run([EXE, "--check", cfg], capture_output=True, env=ENV, timeout=10)
+                assert (check.returncode == 0) == ok, (case, strict, check)
+                status, data = request(True)
+                assert status == (204 if ok else 400), (case, strict, status, data)
+                rejected(port)
+                if ok:
+                    with live(cfg) as (fresh, _):
+                        rejected(fresh)
+                else:
+                    proc = subprocess.run([EXE, cfg], capture_output=True, env=ENV, timeout=10)
+                    assert proc.returncode and b"block" in proc.stderr, proc
+                assert (cache.read_bytes() if cache.exists() else None) == prior
+                assert not list(root.glob("*.tmp"))
+                print(f"PASS {case} strict={strict} check={check.returncode} reload={status} 403 preserved")
+    for behavior, value in [("domain", "bad domain"), ("classical", "DOMAIN-REGEX,["),
+                            ("classical", "RULE-SET,other"), ("classical", "DST-PORT,99999")]:
+        bad.write_text(f"payload: ['{value}']")
+        cfg.write_text(prefix + f"{{type: file, path: invalid.yaml, behavior: {behavior}}}\n" + rules)
+        result = subprocess.run([EXE, "--check", cfg], capture_output=True, env=ENV, timeout=10)
+        assert result.returncode and b"block" in result.stderr, (value, result)
+    bad.write_text("payload: [not-a-network, '127.0.0.1/32']")
+    cfg.write_text(prefix + "{type: file, path: invalid.yaml, behavior: ipcidr}\n" + rules)
+    with live(cfg) as (port, request):
+        rejected(port)
+        assert any("block" in w and "IP-CIDR" in w for w in request()[1]["warnings"])
+    print("PASS malformed domain, regex, nested set, port and mixed-validity CIDR")
 
 
 def exercise(root, url):
@@ -144,6 +207,7 @@ def exercise(root, url):
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Source) as srv:
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
+        semantic_checks(Path(tmp), f"http://127.0.0.1:{srv.server_port}")
         exercise(Path(tmp), f"http://127.0.0.1:{srv.server_port}")
     finally:
         srv.shutdown()

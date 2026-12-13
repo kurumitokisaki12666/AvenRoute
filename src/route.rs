@@ -137,6 +137,13 @@ impl Router {
                 RawRule::Structured{kind,value,target,..} => format!("{kind},{value},{target}"),
             };
             let kind = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
+            // A second, healthy source must not mask a failed policy dependency.
+            if kind == "RULE-SET" && let Some(name) = line.split(',').nth(1).map(str::trim)
+                && rule_sets.get(name).is_some_and(Vec::is_empty)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("rule #{}: rule-provider `{name}` has no usable entries", index + 1)));
+            }
             summaries.clear();
             if matches!(kind.as_str(),"GEOSITE"|"AND"|"OR"|"NOT"|"NETWORK") {
                 let result = line.rsplit_once(',').ok_or_else(||"missing target".to_owned()).and_then(|(expr,name)|{
@@ -415,6 +422,30 @@ impl Router {
     }
 }
 
+// Use the same parser as RULE-SET expansion. In compatibility mode stop at
+// the first effective rule, even if the list is not currently referenced.
+pub(crate) fn validate_rule_payload(rules: &[RawRule], strict: bool) -> io::Result<()> {
+    let sets = HashMap::new();
+    let (mut stages, mut summaries, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    let mut first = None;
+    for (i, rule) in rules.iter().enumerate() {
+        compile_raw_rule(rule.clone(), (Some("DIRECT"), i + 1), &sets,
+                         &mut stages, &mut summaries, &mut warnings, strict);
+        if summaries.is_empty() {
+            let reason = warnings.pop().unwrap_or_else(|| "no usable match".into());
+            first.get_or_insert_with(|| format!("entry #{}: {reason}", i + 1));
+            if strict { break; }
+        } else if !strict {
+            return Ok(());
+        }
+        stages.clear();
+        summaries.clear();
+    }
+    if strict && first.is_none() && !rules.is_empty() { return Ok(()); }
+    Err(io::Error::new(io::ErrorKind::InvalidData,
+        first.unwrap_or_else(|| "empty rule payload".into())))
+}
+
 fn compile_raw_rule(
     raw: RawRule,
     (override_target,rule_no): (Option<&str>,usize),
@@ -509,6 +540,7 @@ fn compile_raw_rule(
                         usable=true;
                         continue;
                     }
+                    let before = warnings.len();
                     let mut expanded=Vec::new();
                     compile_raw_rule(
                         pr.clone(),
@@ -520,10 +552,13 @@ fn compile_raw_rule(
                         strict,
                     );
                     usable |= !expanded.is_empty();
-                    if strict && let Some(warning) = warnings.last_mut() {
-                        *warning = format!("rule-provider `{value}`: {warning}");
-                        return;
+                    if expanded.is_empty() && warnings.len() == before {
+                        warnings.push("no usable match".into());
                     }
+                    for warning in &mut warnings[before..] {
+                        *warning = format!("rule-provider `{value}`: {warning}");
+                    }
+                    if strict && warnings.len() != before { return; }
                 }
                 if !usable { summaries.pop(); }
             } else {

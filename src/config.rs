@@ -690,7 +690,11 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     if content.trim_start().starts_with('[') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "YAML root must be a mapping"));
     }
-    let mut yaml: MihomoYamlConfig = serde_yaml::from_str(content)
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(content)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML parse error: {e}")))?;
+    doc.apply_merge()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML anchor merge error: {e}")))?;
+    let mut yaml: MihomoYamlConfig = serde_yaml::from_value(doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML parse error: {e}")))?;
 
     if yaml.site_path.is_some() { yaml.dns.geosite_path = yaml.site_path.take(); }
@@ -1294,6 +1298,33 @@ mod name_tests {
     fn malformed_proxy_diagnostic_has_field_not_secrets() {
         let item = serde_yaml::from_str("{name: broken-节点, type: ss, password: SECRET-PASSWORD-123, uuid: SECRET-UUID-456, server: 'https://example.invalid/sub', port: bad}").unwrap();
         assert_eq!(parse_proxy_item(20, &item).unwrap_err(), "proxy #21 (\"broken-节点\"): invalid field `port`");
+    }
+
+    #[test]
+    fn expands_yaml_anchor_merges_in_rule_providers_and_groups() {
+        let cfg = parse_mihomo_yaml(
+            r#"
+rule-anchor:
+  domain: &domain {type: http, interval: 86400, behavior: domain, format: mrs}
+proxies:
+  - {name: HK-01, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [HK-01]}
+rule-providers:
+  private_domain:
+    <<: *domain
+    url: "https://example.invalid/private.mrs"
+rules:
+  - RULE-SET,private_domain,DIRECT
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+        let rp = cfg.rule_providers.get("private_domain").unwrap();
+        assert_eq!(rp.provider_type, "http");
+        assert_eq!(rp.behavior.as_deref(), Some("domain"));
+        assert_eq!(rp.format.as_deref(), Some("mrs"));
+        assert_eq!(rp.url.as_deref(), Some("https://example.invalid/private.mrs"));
     }
 
     #[test]

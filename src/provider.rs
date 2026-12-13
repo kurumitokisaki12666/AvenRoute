@@ -382,10 +382,16 @@ fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
 
 fn parse_proxy_provider(content: &str, filter: Option<&str>, strict: bool) -> io::Result<(Vec<ProxyConfig>, Vec<String>)> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let doc: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| {
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid proxy-provider YAML: {e}"),
+        )
+    })?;
+    doc.apply_merge().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid proxy-provider YAML anchor merge: {e}"),
         )
     })?;
 

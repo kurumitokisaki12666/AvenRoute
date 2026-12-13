@@ -280,6 +280,34 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         blocked_local_ports.push(l.local_addr()?.port());
     }
 
+    let missing_http_rule_providers: std::collections::BTreeMap<String, crate::config::RuleProviderConfig> =
+        if !check_only && !offline {
+            cfg.rule_providers
+                .iter()
+                .filter(|(name, rp)| {
+                    rp.provider_type.eq_ignore_ascii_case("http")
+                        && providers.rule_sets.get(*name).is_none_or(Vec::is_empty)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+    let bootstrap_ctx = if !missing_http_rule_providers.is_empty() && (mixed_port > 0 || http_port > 0) {
+        Some((
+            missing_http_rule_providers,
+            cfg.rules.clone(),
+            providers.rule_sets.clone(),
+            cfg.default_target.clone(),
+            global_target.clone(),
+            cfg.strict_routing,
+            base_dir.clone(),
+            Arc::clone(&geoip),
+        ))
+    } else {
+        None
+    };
+
     let sites = crate::route::Sites::load(&cfg, base_dir.as_deref(), &providers.rule_sets);
     let outbounds = Arc::new(OutboundManager::new(
         cfg.proxies,
@@ -356,6 +384,87 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         Arc::clone(&shared_router),
         Arc::clone(&health_check_reload),
     ));
+
+    if let Some((
+        missing_rule_providers,
+        raw_rules,
+        mut rule_sets,
+        default_target,
+        global_target,
+        strict_routing,
+        base_dir,
+        geoip,
+    )) = bootstrap_ctx
+    {
+        let proxy_port = if mixed_port > 0 { mixed_port } else { http_port };
+        let shared = Arc::clone(&shared_router);
+        let outbounds_ref = Arc::clone(&outbounds);
+        tokio::spawn(async move {
+            let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+            let mut remaining = missing_rule_providers;
+            for delay_secs in [2u64, 8u64] {
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                if remaining.is_empty() {
+                    break;
+                }
+                eprintln!(
+                    "[info] bootstrapping {} rule-provider(s) via local proxy {proxy_url}...",
+                    remaining.len()
+                );
+                let Ok(fetched) = provider::load_rule_providers_via_proxy(
+                    &remaining,
+                    base_dir.as_deref(),
+                    false,
+                    &proxy_url,
+                )
+                .await
+                else {
+                    continue;
+                };
+                for warning in fetched.caches.publish() {
+                    eprintln!("[warn] {warning}");
+                }
+                let mut newly_loaded = 0usize;
+                for (name, rules) in fetched.rule_sets {
+                    if !rules.is_empty() {
+                        rule_sets.insert(name.clone(), rules);
+                        remaining.remove(&name);
+                        newly_loaded += 1;
+                    }
+                }
+                if newly_loaded > 0 {
+                    let current_mode = shared
+                        .read()
+                        .map(|r| r.mode())
+                        .unwrap_or(crate::config::RouteMode::Rule);
+                    match Router::new(
+                        raw_rules.clone(),
+                        &rule_sets,
+                        default_target.clone(),
+                        global_target.clone(),
+                        current_mode,
+                        Arc::clone(&outbounds_ref),
+                        Arc::clone(&geoip),
+                        strict_routing,
+                        crate::route::Sites::default(),
+                    ) {
+                        Ok(updated) => {
+                            if let Ok(mut guard) = shared.write() {
+                                *guard = Arc::new(updated);
+                            }
+                            eprintln!(
+                                "[info] bootstrapped {newly_loaded} rule-provider(s) via proxy; routing table updated ({} remaining)",
+                                remaining.len()
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("[warn] failed to rebuild router after rule-provider bootstrap: {err}");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let addr = |l: &Option<TcpListener>| l.as_ref().map(TcpListener::local_addr).transpose();
     let listeners = [addr(&mixed_listener)?, addr(&socks_listener)?, addr(&http_listener)?,

@@ -20,6 +20,7 @@ pub(crate) struct BlockingWork {
     permit: Option<Arc<OwnedSemaphorePermit>>,
     check_only: bool,
     offline: bool,
+    proxy_url: Option<String>,
 }
 
 impl BlockingWork {
@@ -183,7 +184,36 @@ pub async fn load_all_providers(
     check_only: bool,
     offline: bool,
 ) -> io::Result<LoadedProviders> {
-    load_all_with_work(proxy_providers, rule_providers, base_dir, strict, &BlockingWork { check_only, offline, permit: None }).await
+    load_all_with_work(proxy_providers, rule_providers, base_dir, strict, &BlockingWork { check_only, offline, permit: None, proxy_url: None }).await
+}
+
+pub(crate) async fn load_rule_providers_via_proxy(
+    rule_providers: &BTreeMap<String, RuleProviderConfig>,
+    base_dir: Option<&Path>,
+    strict: bool,
+    proxy_url: &str,
+) -> io::Result<LoadedProviders> {
+    load_all_with_work(
+        &BTreeMap::new(),
+        rule_providers,
+        base_dir,
+        strict,
+        &BlockingWork {
+            check_only: false,
+            offline: false,
+            permit: None,
+            proxy_url: Some(proxy_url.to_owned()),
+        },
+    )
+    .await
+}
+
+fn auto_rule_cache_path(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    format!("provider_cache/{safe}.cache")
 }
 
 pub(crate) async fn load_all_with_work(
@@ -201,14 +231,18 @@ pub(crate) async fn load_all_with_work(
             warnings: Vec::new(),
         });
     }
+    let proxy_url = work.proxy_url.clone();
     let client = work
-        .run(|| {
-            reqwest::Client::builder()
+        .run(move || {
+            let mut builder = reqwest::Client::builder()
                 .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
                 .timeout(PROVIDER_TIMEOUT)
-                .user_agent(concat!("AvenRoute/", env!("CARGO_PKG_VERSION"), " (Mihomo/sing-box compatible)"))
-                .build()
-                .map_err(io::Error::other)
+                .user_agent(concat!("AvenRoute/", env!("CARGO_PKG_VERSION"), " (Mihomo/sing-box compatible)"));
+            if let Some(ref url) = proxy_url {
+                let proxy = reqwest::Proxy::all(url).map_err(io::Error::other)?;
+                builder = builder.proxy(proxy);
+            }
+            builder.build().map_err(io::Error::other)
         })
         .await?;
 
@@ -242,8 +276,17 @@ pub(crate) async fn load_all_with_work(
         jobs.push(async move {
             let behavior = cfg.behavior.as_deref().unwrap_or("classical").to_ascii_lowercase();
             let format = cfg.format.as_deref().map(str::to_ascii_lowercase);
+            let auto_cache = if cfg.path.is_none()
+                && cfg.provider_type.eq_ignore_ascii_case("http")
+                && base_dir.is_some()
+            {
+                Some(auto_rule_cache_path(name))
+            } else {
+                None
+            };
+            let effective_path = cfg.path.as_deref().or(auto_cache.as_deref());
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
-                (cfg.path.as_deref(), base_dir), work, !strict || format.as_deref() == Some("mrs"), move |bytes| {
+                (effective_path, base_dir), work, !strict || format.as_deref() == Some("mrs"), move |bytes| {
                     if format.as_deref() == Some("mrs") {
                         let set = crate::mrs::Set::read(bytes, &behavior)?;
                         return Ok(Batch::Rules(vec![RawRule::Mrs(Arc::new(set))]));

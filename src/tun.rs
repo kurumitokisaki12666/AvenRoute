@@ -272,7 +272,7 @@ impl WindowsTun {
             )?;
         }
         if cfg.auto_route && !prefixes.is_empty() {
-            // Point Wintun IPv4 DNS to 198.18.0.2 so system DNS queries enter TUN and hit dns-hijack
+            // Point Wintun IPv4 & IPv6 DNS into the TUN subnet so system DNS queries hit dns-hijack
             let _ = configure_wintun(
                 "IPv4 DNS",
                 [
@@ -282,6 +282,19 @@ impl WindowsTun {
                     &ipv4_name,
                     "source=static",
                     "address=198.18.0.2",
+                    "register=none",
+                    "validate=no",
+                ],
+            );
+            let _ = configure_wintun(
+                "IPv6 DNS",
+                [
+                    "ipv6",
+                    "set",
+                    "dnsservers",
+                    &ipv4_name,
+                    "source=static",
+                    "address=fd00:a7e0:726f::2",
                     "register=none",
                     "validate=no",
                 ],
@@ -375,6 +388,7 @@ fn effective_windows_routes(cfg: &TunConfig) -> io::Result<std::collections::BTr
         let mut split = std::collections::BTreeSet::new();
         split.insert("0.0.0.0/1".parse().expect("valid split-default CIDR"));
         split.insert("128.0.0.0/1".parse().expect("valid split-default CIDR"));
+        split.insert("2000::/3".parse().expect("valid IPv6 global unicast CIDR"));
         return Ok(split);
     }
     windows_route_prefixes(cfg)
@@ -1052,5 +1066,19 @@ mod tests {
         packet[24..26].copy_from_slice(&200u16.to_be_bytes());
         assert!(parse_ipv4_udp_datagram(&packet).is_none());
         assert!(build_ipv4_udp_packet(source, destination, &[0; 65_508]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn effective_windows_routes_covers_ipv4_and_ipv6_global() {
+        let cfg = TunConfig {
+            enable: true,
+            auto_route: true,
+            ..Default::default()
+        };
+        let routes = effective_windows_routes(&cfg).unwrap();
+        assert!(routes.contains(&"0.0.0.0/1".parse().unwrap()));
+        assert!(routes.contains(&"128.0.0.0/1".parse().unwrap()));
+        assert!(routes.contains(&"2000::/3".parse().unwrap()));
     }
 }

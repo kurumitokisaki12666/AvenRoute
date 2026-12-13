@@ -60,16 +60,34 @@ mod win {
     pub fn active() -> bool {
         INDICES.get().is_some()
     }
-    pub async fn resolve(host: &str) -> io::Result<Vec<SocketAddr>> {
-        use windows_sys::Win32::NetworkManagement::Dns::*;
+    pub async fn resolve(host: &str, early: crate::dns::race::Hint<'_>) -> io::Result<Vec<std::net::IpAddr>> {
+        use windows_sys::Win32::NetworkManagement::Dns::{DNS_TYPE_A, DNS_TYPE_AAAA};
         let ids = *INDICES.get().ok_or(io::ErrorKind::NotConnected)?;
+        let ips = crate::dns::race::families(
+            resolve_family(host, DNS_TYPE_A, ids[0]),
+            resolve_family(host, DNS_TYPE_AAAA, ids[1]),
+            early,
+        ).await?;
+        if ips.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(ips)
+    }
+
+    async fn resolve_family(host: &str, kind: u16, index: u32) -> io::Result<Vec<std::net::IpAddr>> {
+        use windows_sys::Win32::NetworkManagement::Dns::*;
+        if index == 0 {
+            return Ok(Vec::new());
+        }
+        // Synchronous DnsQueryEx can outlive a cancelled async lookup. Keep
+        // the permit inside the blocking task until Windows actually returns.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+        let permit = SLOTS.acquire().await.map_err(io::Error::other)?;
         let name: Vec<u16> = host.encode_utf16().chain([0]).collect();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut out = Vec::new();
-            for (kind, index) in [(DNS_TYPE_A, ids[0]), (DNS_TYPE_AAAA, ids[1])] {
-                if index == 0 {
-                    continue;
-                }
+            {
                 let req = DNS_QUERY_REQUEST {
                     Version: DNS_QUERY_REQUEST_VERSION1,
                     QueryName: name.as_ptr(),
@@ -89,9 +107,9 @@ mod win {
                         let r = &*ptr;
                         if r.wType == kind {
                             if kind == DNS_TYPE_A {
-                                out.push(SocketAddr::from((r.Data.A.IpAddress.to_ne_bytes(), 0)))
+                                out.push(std::net::IpAddr::from(r.Data.A.IpAddress.to_ne_bytes()))
                             } else {
-                                out.push(SocketAddr::from((r.Data.AAAA.Ip6Address.IP6Byte, 0)))
+                                out.push(std::net::IpAddr::from(r.Data.AAAA.Ip6Address.IP6Byte))
                             }
                         }
                         ptr = r.pNext;

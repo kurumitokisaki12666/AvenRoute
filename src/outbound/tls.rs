@@ -30,13 +30,44 @@ pub(super) fn stage(value: impl Into<String>) {
     let _ = PROBE_STAGE.try_with(|stage| *stage.lock().unwrap() = value.into());
 }
 
-async fn stagger<F, Fut>(addresses: Vec<std::net::SocketAddr>, dial: F) -> io::Result<TcpStream>
+fn alternate_families(addresses: &mut [std::net::SocketAddr]) {
+    let Some(first) = addresses.first() else { return };
+    let prefer_v4 = first.is_ipv4();
+    if addresses.iter().all(|a| a.is_ipv4() == prefer_v4) {
+        return;
+    }
+    let (preferred, other): (Vec<_>, Vec<_>) = addresses.iter().copied()
+        .partition(|a| a.is_ipv4() == prefer_v4);
+    let (mut a, mut b) = (preferred.into_iter(), other.into_iter());
+    for (i, slot) in addresses.iter_mut().enumerate() {
+        let next = if i % 2 == 0 {
+            a.next().or_else(|| b.next())
+        } else {
+            b.next().or_else(|| a.next())
+        };
+        if let Some(addr) = next {
+            *slot = addr;
+        }
+    }
+}
+
+#[test]
+fn address_order_preserves_preference_and_each_family() {
+    let mut addrs: Vec<std::net::SocketAddr> = [
+        "[::1]:1", "[::1]:2", "[::1]:3", "127.0.0.1:4", "127.0.0.1:5",
+    ].iter().map(|s| s.parse().unwrap()).collect();
+    alternate_families(&mut addrs);
+    assert_eq!(addrs.iter().map(|a| a.port()).collect::<Vec<_>>(), [1, 4, 2, 5, 3]);
+}
+
+pub(super) async fn stagger<F, Fut>(mut addresses: Vec<std::net::SocketAddr>, dial: F) -> io::Result<TcpStream>
 where
     F: Fn(std::net::SocketAddr) -> Fut,
     Fut: std::future::Future<Output = io::Result<TcpStream>>,
 {
     use futures_util::{stream::FuturesUnordered, StreamExt};
     use tokio::time::{Duration, sleep, timeout};
+    alternate_families(&mut addresses);
     let mut pending = FuturesUnordered::new();
     let mut addresses = addresses.into_iter().peekable();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no resolved addresses for upstream");
@@ -66,7 +97,7 @@ where
                 Some(Err(error)) => last = error,
                 None => return Err(last),
             },
-            _ = sleep(Duration::from_millis(250)), if addresses.peek().is_some() => {}
+            _ = sleep(Duration::from_millis(250)), if pending.len() < 2 && addresses.peek().is_some() => {}
         }
     }
 }

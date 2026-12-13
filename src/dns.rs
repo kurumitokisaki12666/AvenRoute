@@ -20,6 +20,7 @@ use crate::route::Router;
 pub(crate) mod domain_set;
 #[cfg(windows)]
 mod bound;
+pub(crate) mod race;
 mod transport;
 use domain_set::{DomainSet, GeoSite};
 use transport::{DoqServer, SecureServer, query_doh, query_doq};
@@ -200,6 +201,7 @@ pub struct DnsResolver {
     listen: Option<SocketAddr>,
     system_resolver_fallback: bool,
     upstreams: Vec<Upstream>,
+    fallback: Vec<Upstream>,
     policies: Vec<DnsPolicy>,
     bootstrap_servers: Vec<SocketAddr>,
     encrypted_required: bool,
@@ -307,16 +309,17 @@ impl DnsResolver {
         } else {
             &[]
         };
-        let general_servers = config
+        let mut general_servers = config
             .nameserver
             .iter()
             .chain(&config.fallback)
             .chain(ordinary);
-        let encrypted_required = general_servers.clone().any(|server| {
+        let encrypted_required = general_servers.any(|server| {
             let server = server.trim();
             server.starts_with("tls://") || server.starts_with("quic://")
         });
-        let upstreams = parse_upstreams(general_servers, &mut warnings);
+        let upstreams = parse_upstreams(config.nameserver.iter().chain(ordinary), &mut warnings);
+        let fallback = parse_upstreams(&config.fallback, &mut warnings);
         let bootstrap_servers = config
             .default_nameserver
             .iter()
@@ -388,6 +391,7 @@ impl DnsResolver {
             listen: listener_addr(config).expect("validated dns configuration"),
             system_resolver_fallback: config.system_resolver_fallback.unwrap_or(true),
             upstreams,
+            fallback,
             policies,
             bootstrap_servers,
             encrypted_required,
@@ -452,19 +456,19 @@ impl DnsResolver {
     }
 
     // A matched policy owns the query, even if none of its upstreams is usable.
-    fn servers_for(&self, name: &str) -> (&[Upstream], bool) {
+    fn servers_for(&self, name: &str) -> ([&[Upstream]; 2], bool) {
         if !self.enabled {
-            return (&[], self.system_resolver_fallback);
+            return ([&[], &[]], self.system_resolver_fallback);
         }
         if let Some(policy) = self
             .policies
             .iter()
             .find(|policy| policy.matcher.matches(name))
         {
-            return (&policy.upstreams, false);
+            return ([&policy.upstreams, &[]], false);
         }
         (
-            &self.upstreams,
+            [&self.upstreams, &self.fallback],
             self.system_resolver_fallback && !self.encrypted_required,
         )
     }
@@ -512,9 +516,9 @@ impl DnsResolver {
                         "system DNS supports only A and AAAA questions",
                     ));
                 }
-                let addrs = self.lookup_system(&format!("{}.", q.name)).await?;
+                let addrs = self.system_ips(&format!("{}.", q.name), None).await?;
                 let mut ips = Vec::new();
-                for ip in addrs.into_iter().map(|addr| addr.ip().to_canonical()) {
+                for ip in addrs.into_iter().map(|ip| ip.to_canonical()) {
                     if ip.is_ipv4() == (q.kind == 1) && !ips.contains(&ip) && ips.len() < 16 {
                         ips.push(ip);
                     }
@@ -533,6 +537,15 @@ impl DnsResolver {
     }
 
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_inner(host, port, None).await
+    }
+
+    pub(crate) async fn resolve_inner(
+        &self,
+        host: &str,
+        port: u16,
+        early: race::Hint<'_>,
+    ) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
         }
@@ -549,42 +562,21 @@ impl DnsResolver {
                 .collect());
         }
 
-        let (servers, allow_fallback) = self.servers_for(&key);
-        let mut ips = Vec::new();
-        let mut last_error = io::Error::new(
+        let (tiers, allow_fallback) = self.servers_for(&key);
+        let mut result = Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("DNS returned no addresses for {host}"),
-        );
-        for upstream in servers {
-            let result = if matches!(upstream, Upstream::System) {
-                self.lookup_system(host)
-                    .await
-                    .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
-            } else {
-                let a = build_dns_query(&key, 1)?;
-                let aaaa = build_dns_query(&key, 28)?;
-                self.query_pair(upstream, &a, &aaaa).await
-            };
-            match result {
-                Ok(found) if !found.is_empty() => {
-                    ips = found;
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) => last_error = error,
+        ));
+        for tier in tiers.into_iter().filter(|tier| !tier.is_empty()) {
+            result = race::first_usable(tier, |server| self.resolve_on(server, &key, early)).await;
+            if result.is_ok() {
+                break;
             }
         }
-        if ips.is_empty() && allow_fallback {
-            ips.extend(
-                self.lookup_system(host)
-                    .await?
-                    .into_iter()
-                    .map(|addr| addr.ip()),
-            );
+        if result.is_err() && allow_fallback {
+            result = self.system_ips(host, early).await;
         }
-        if ips.is_empty() {
-            return Err(last_error);
-        }
+        let mut ips = result?;
         for ip in &mut ips {
             *ip = ip.to_canonical();
         }
@@ -603,49 +595,63 @@ impl DnsResolver {
                 },
             );
         }
-        Ok(ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect())
+        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
     }
 
-    async fn query_pair(
+    async fn resolve_on(
         &self,
         upstream: &Upstream,
-        a: &[u8],
-        aaaa: &[u8],
+        host: &str,
+        early: race::Hint<'_>,
     ) -> io::Result<Vec<IpAddr>> {
-        let (r4, r6) = match upstream {
-            // Resolve the upstream once per pair, not once per address family.
-            Upstream::Dot(server) => {
-                let addresses = timed(server.addresses(self)).await?;
-                tokio::join!(
-                    timed(server.query_dot(self, &addresses, a)),
-                    timed(server.query_dot(self, &addresses, aaaa))
-                )
-            }
-            _ => tokio::join!(self.exchange(upstream, a), self.exchange(upstream, aaaa)),
+        if matches!(upstream, Upstream::System) {
+            return self.system_ips(host, early).await;
+        }
+        let a = build_dns_query(host, 1)?;
+        let aaaa = build_dns_query(host, 28)?;
+        let addresses = match upstream {
+            Upstream::Dot(server) => timed(server.addresses(self)).await?,
+            _ => Vec::new(),
         };
-        collect_answers(r4, a, r6, aaaa)
+        let query = async |wire: &[u8]| {
+            let reply = match upstream {
+                Upstream::Dot(server) => timed(server.query_dot(self, &addresses, wire)).await?,
+                _ => self.exchange(upstream, wire).await?,
+            };
+            parse_dns_response(&reply, wire)
+        };
+        let answer = race::families(query(&a), query(&aaaa), early).await?;
+        if answer.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(answer)
     }
 
-    async fn lookup_system(&self, host: &str) -> io::Result<Vec<SocketAddr>> {
+    async fn system_ips(&self, host: &str, early: race::Hint<'_>) -> io::Result<Vec<IpAddr>> {
         if !self.system_resolver_fallback {
             return Err(invalid_input("system DNS resolution is disabled"));
         }
         #[cfg(windows)]
-        if crate::egress::active(){return timeout(DNS_TIMEOUT,crate::egress::resolve(host)).await?}
+        if crate::egress::active() {
+            return timeout(DNS_TIMEOUT, crate::egress::resolve(host, early)).await?;
+        }
+        #[cfg(not(windows))]
+        let _ = early;
         let addrs = timeout(DNS_TIMEOUT, lookup_host((host, 0))).await??;
-        Ok(addrs.collect())
+        let ips: Vec<_> = addrs.map(|a| a.ip()).collect();
+        if ips.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(ips)
     }
 
     async fn bootstrap(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if self.bootstrap_servers.is_empty() {
             return Ok(self
-                .lookup_system(host)
+                .system_ips(host, None)
                 .await?
                 .into_iter()
-                .map(|addr| SocketAddr::new(addr.ip(), port))
+                .map(|ip| SocketAddr::new(ip, port))
                 .collect());
         }
         for &server in &self.bootstrap_servers {
@@ -702,16 +708,18 @@ impl DnsResolver {
                 _ => {}
             }
         }
-        let (servers, allow_fallback) = self.servers_for(&q.name);
-        for upstream in servers {
-            // Use an independent ID, restoring the client's ID before responding.
-            let mut query = packet.to_vec();
-            query[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
-            if let Ok(mut reply) = self.exchange(upstream, &query).await
-                && reply[2] & 2 == 0
-                && matches!(reply[3] & 15, 0 | 3)
-            {
+        let (tiers, allow_fallback) = self.servers_for(&q.name);
+        for tier in tiers.into_iter().filter(|tier| !tier.is_empty()) {
+            if let Ok(reply) = race::first_usable(tier, |upstream| async move {
+                let mut query = packet.to_vec();
+                query[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+                let mut reply = self.exchange(upstream, &query).await?;
+                if reply[2] & 2 != 0 || !matches!(reply[3] & 15, 0 | 3) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 reply[..2].copy_from_slice(&packet[..2]);
+                Ok(reply)
+            }).await {
                 return Some(reply);
             }
         }

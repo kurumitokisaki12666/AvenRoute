@@ -48,27 +48,62 @@ pub async fn connect_direct(
     dns: &DnsResolver,
     blocked_local_ports: &[u16],
 ) -> io::Result<BoxStream> {
-    let addrs = resolve_direct_addrs(target, dns).await?;
-    connect_direct_addrs(&addrs, blocked_local_ports).await
+    use tokio::time::{Duration, timeout};
+    let host = target.dns_name();
+    let port = target.port();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut lookup = Box::pin(dns.resolve_inner(&host, port, Some(&tx)));
+    let first = tokio::select! {
+        biased;
+        all = &mut lookup => return connect_direct_addrs(&all?, blocked_local_ports).await,
+        Some(ip) = rx.recv() => SocketAddr::new(ip, port),
+    };
+    if let Ok(all) = timeout(Duration::from_millis(40), &mut lookup).await {
+        return connect_direct_addrs(&all?, blocked_local_ports).await;
+    }
+    check_local_destination(first, blocked_local_ports)?;
+    let single = [first];
+    let mut dial = Box::pin(connect_direct_addrs(&single, blocked_local_ports));
+    let remaining = async {
+        let mut rest = lookup.await?;
+        rest.retain(|addr| *addr != first);
+        connect_direct_addrs(&rest, blocked_local_ports).await
+    };
+    tokio::pin!(remaining);
+    // Keep the original lookup alive, including when the early dial fails.
+    // Drop both outstanding work and any losing socket on first success.
+    tokio::select! {
+        result = &mut dial => match result {
+            Ok(stream) => Ok(stream),
+            Err(first_err) => remaining.await.map_err(|_| first_err),
+        },
+        result = &mut remaining => match result {
+            Ok(stream) => Ok(stream),
+            Err(_) => dial.await,
+        }
+    }
 }
 
 pub async fn connect_direct_addrs(
     addrs: &[SocketAddr],
     blocked_local_ports: &[u16],
 ) -> io::Result<BoxStream> {
-    let mut last_err = None;
     for &addr in addrs {
         check_local_destination(addr, blocked_local_ports)?;
-        match crate::egress::tcp(addr).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(Box::new(stream));
-            }
-            Err(err) => last_err = Some(err),
-        }
     }
-    Err(last_err
-        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no destination addresses")))
+    let stream = match addrs {
+        [] => return Err(io::Error::new(io::ErrorKind::NotFound, "no destination addresses")),
+        [addr] => {
+            let stream = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                crate::egress::tcp(*addr),
+            ).await??;
+            let _ = stream.set_nodelay(true);
+            stream
+        }
+        _ => super::tls::stagger(addrs.to_vec(), crate::egress::tcp).await?,
+    };
+    Ok(Box::new(stream))
 }
 
 #[cfg(test)]

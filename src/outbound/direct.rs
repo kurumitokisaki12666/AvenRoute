@@ -48,7 +48,6 @@ pub async fn connect_direct(
     dns: &DnsResolver,
     blocked_local_ports: &[u16],
 ) -> io::Result<BoxStream> {
-    use tokio::time::{Duration, timeout};
     let host = target.dns_name();
     let port = target.port();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -58,7 +57,7 @@ pub async fn connect_direct(
         all = &mut lookup => return connect_direct_addrs(&all?, blocked_local_ports).await,
         Some(ip) = rx.recv() => SocketAddr::new(ip, port),
     };
-    if let Ok(all) = timeout(Duration::from_millis(40), &mut lookup).await {
+    if let Some(all) = dns.finish_pair(&host, &mut lookup).await {
         return connect_direct_addrs(&all?, blocked_local_ports).await;
     }
     check_local_destination(first, blocked_local_ports)?;

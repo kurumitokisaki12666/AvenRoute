@@ -2,6 +2,68 @@ use super::{Duration, Future, IpAddr, Upstream, io, timeout};
 
 pub(crate) type Hint<'a> = Option<&'a tokio::sync::mpsc::Sender<IpAddr>>;
 
+// A slow second family should cost at most one grace window per host.
+// Remember only timing, never an address. A policy reload starts fresh.
+#[derive(Default)]
+pub(super) struct SlowFamilies(
+    std::sync::Mutex<std::collections::HashMap<Box<str>, std::time::Instant>>,
+);
+
+impl SlowFamilies {
+    fn recent(&self, host: &str) -> bool {
+        self.0.lock().is_ok_and(|times| {
+            times
+                .get(host)
+                .is_some_and(|until| *until > std::time::Instant::now())
+        })
+    }
+
+    fn record(&self, host: &str) {
+        if let Ok(mut times) = self.0.lock() {
+            let now = std::time::Instant::now();
+            if times.len() >= 128 {
+                times.retain(|_, until| *until > now);
+            }
+            if times.len() < 128 {
+                times.insert(host.into(), now + Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+impl super::DnsResolver {
+    pub(crate) async fn finish_pair<F: Future>(&self, host: &str, lookup: F) -> Option<F::Output> {
+        if self.slow_families.recent(host) {
+            return None;
+        }
+        match timeout(Duration::from_millis(40), lookup).await {
+            Ok(result) => Some(result),
+            Err(_) => {
+                self.slow_families.record(host);
+                None
+            }
+        }
+    }
+}
+
+#[test]
+fn slow_family_timing_is_bounded_expires_and_never_transfers_between_hosts() {
+    let times = SlowFamilies::default();
+    times.record("a.test");
+    assert!(times.recent("a.test"));
+    assert!(!times.recent("b.test"));
+    times
+        .0
+        .lock()
+        .unwrap()
+        .insert("a.test".into(), std::time::Instant::now());
+    assert!(!times.recent("a.test"));
+    for i in 0..200 {
+        times.record(&format!("{i}.test"));
+    }
+    assert_eq!(times.0.lock().unwrap().len(), 128);
+}
+
 // Hedge only adjacent peers of the same transport in one selected DNS tier.
 // Never speculate across a policy, fallback boundary or system resolver.
 pub(super) async fn first_usable<'a, T, F, Fut>(

@@ -207,6 +207,7 @@ pub struct DnsResolver {
     encrypted_required: bool,
     pub warnings: Vec<String>,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    slow_families: race::SlowFamilies,
     fake_range: Option<Ipv4Net>,
     fake_ip: Option<Arc<RwLock<FakeIpPool>>>,
     fake_filters: Vec<String>,
@@ -397,6 +398,7 @@ impl DnsResolver {
             encrypted_required,
             warnings,
             cache: RwLock::new(HashMap::new()),
+            slow_families: race::SlowFamilies::default(),
             fake_range,
             fake_ip: fake_range.map(|net| Arc::new(RwLock::new(FakeIpPool::new(net)))),
             fake_filters: config

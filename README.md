@@ -227,7 +227,9 @@ instead. Policy queries never spill into the main list. The first usable
 reply wins, so use peers with equivalent answers and privacy settings.
 
 For direct TCP, a known destination can proceed after a 40 ms grace period
-for the other address family. Partial results are not cached. IP-based
+for the other address family. After a slow second family, the same hostname
+can skip this grace period for 30 seconds (up to 128 names per resolver).
+The next connection still uses a fresh reply. Partial results are not cached. IP-based
 routing still waits for both families or their normal error/timeout.
 Direct dials alternate address families at 250 ms intervals, at most three
 in flight, with 2.5 seconds per attempt. The loopback test simulates a

@@ -7,7 +7,8 @@
 - Query a slow resolver's same-transport peer after 150 ms without crossing
   DNS policy or fallback tiers. Parallelize interface-bound Windows lookups.
 - Allow direct TCP to start with one usable address family while keeping
-  partial answers out of the routing cache. Stagger alternate addresses and
+  partial answers out of the routing cache. Remember recent slow lookups
+  for 30 seconds to avoid repeated waits. Stagger alternate addresses and
   bound simultaneous attempts to avoid waiting on a blackholed first IP.
 - Add full-process latency, DNS isolation and late IPv6 rejection tests to
   the Windows build. No client settings or system routes are changed.

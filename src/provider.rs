@@ -115,6 +115,29 @@ pub struct LoadedProviders {
     pub warnings: Vec<String>,
 }
 
+impl LoadedProviders {
+    // Test presence before policy deduplication: two valid sources may name
+    // the same node. A working rule list cannot replace missing proxy nodes.
+    pub(crate) fn require_available(&self, cfg: &crate::config::AppConfig) -> io::Result<()> {
+        let mut missing = Vec::new();
+        if !cfg.proxy_providers.is_empty() && self.proxy_sets.values().all(Vec::is_empty) {
+            missing.push("proxy-providers");
+        }
+        if !cfg.rule_providers.is_empty() && self.rule_sets.values().all(Vec::is_empty) {
+            missing.push("rule-providers");
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut message = format!("no usable entries from {}", missing.join(" or "));
+        for warning in &self.warnings {
+            message.push_str("; ");
+            message.push_str(warning);
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidData, message))
+    }
+}
+
 pub async fn load_all_providers(
     proxy_providers: &BTreeMap<String, ProxyProviderConfig>,
     rule_providers: &BTreeMap<String, RuleProviderConfig>,
@@ -189,6 +212,11 @@ pub(crate) async fn load_all_with_work(
                     }
                     let rules = if strict { parse_strict_rule_provider(text(bytes)?, &behavior, format.as_deref())? }
                         else { parse_rule_provider(text(bytes)?, &behavior) };
+                    // Treat empty responses like failed downloads before committing
+                    // a cache file, so an empty HTTP 200 cannot evict valid rules.
+                    if rules.is_empty() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty rule payload"));
+                    }
                     Ok(Batch::Rules(rules))
                 }).await;
             ("rule-provider", name.as_str(), result)
@@ -203,6 +231,9 @@ pub(crate) async fn load_all_with_work(
             Ok(Batch::Nodes(nodes, skipped)) => {
                 warnings.extend(skipped.into_iter().map(|label|
                     format!("proxy-provider `{name}`: skipped malformed {label}")));
+                if nodes.is_empty() {
+                    warnings.push(format!("proxy-provider `{name}`: no nodes match filter"));
+                }
                 proxy_sets.insert(name.to_owned(), nodes);
             }
             Ok(Batch::Rules(rules)) => { rule_sets.insert(name.to_owned(), rules); }

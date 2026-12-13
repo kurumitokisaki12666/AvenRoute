@@ -62,6 +62,14 @@ def run(exe, root):
         msg = request(content="strict-routing: true\n" + both, status=400)
         assert "strict routing" in msg["message"] and "duplicate" in msg["message"]
         assert node() == "192.0.2.1"
+        for content, missing in [
+            (profile("gone: {type: file, path: missing.yaml}"), "proxy-providers"),
+            (base + "rule-providers: {lost: {type: file, path: missing.yaml}}", "rule-providers"),
+        ]:
+            msg = request(content=content, status=400)
+            assert "no usable entries from " + missing in msg["message"], msg
+            assert node() == "192.0.2.1"
+        print("PASS failed proxy/rule refresh retains live policy")
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()

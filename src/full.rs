@@ -172,6 +172,9 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         offline,
     )
     .await?;
+    if check_only {
+        providers.require_available(&cfg)?;
+    }
     let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
     for warning in &policy_warnings {
         eprintln!("[warn] {warning}");

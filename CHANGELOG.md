@@ -4,6 +4,10 @@
 
 ### Breaking changes
 
+- Fail full-build preflight and policy reload if all configured proxy sources
+  or all rule sources yield no usable entries. Preserve the active policy on
+  failure. An empty downloaded rule list no longer replaces a good cache.
+
 - In one profile, keep the first definition and warn on collisions. Inline nodes
   win, followed by providers in lexical order and then groups. Strict mode rejects
   duplicates. Rename conflicting entries to use both. Separate profiles stay isolated.

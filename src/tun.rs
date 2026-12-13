@@ -726,10 +726,10 @@ async fn run_data_plane(
                         (None, Vec::new())
                     };
                     let sniffed = host.as_deref().and_then(|name| Target::new(name, dest.port()).ok());
-                    let (outbound, effective, _) = router.decide_with_domain(&target, sniffed.as_ref()).await;
+                    let (outbound, effective, resolved) = router.decide_with_domain(&target, sniffed.as_ref()).await;
                     let Ok(Ok(mut upstream)) = timeout(
                         Duration::from_secs(15),
-                        router.outbounds().connect(&outbound, &effective),
+                        router.outbounds().connect_routed(&outbound, &effective, resolved.as_deref()),
                     ).await else {
                         return;
                     };
@@ -791,7 +791,7 @@ async fn run_data_plane(
             let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else {
                 return;
             };
-            let (outbound, effective, _) = router.decide_udp(&target).await;
+            let (outbound, effective, resolved) = router.decide_udp(&target).await;
             let reply = match router
                 .outbounds()
                 .exchange_udp(&outbound, &effective, payload)
@@ -799,7 +799,7 @@ async fn run_data_plane(
             {
                 Ok(Some(reply)) => reply,
                 Ok(None) => {
-                    let Ok(peer) = direct_udp_peer(&effective, router.outbounds()).await else {
+                    let Ok(peer) = direct_udp_peer(&effective, router.outbounds(), resolved.as_deref()).await else {
                         return;
                     };
                     if !shared_router
@@ -916,8 +916,8 @@ pub async fn start_tun(_cfg: TunConfig, _router: Arc<RwLock<Arc<Router>>>) -> io
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
-async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager) -> io::Result<SocketAddr> {
-    outbounds.resolve_direct_udp(target).await
+async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager, resolved: Option<&[SocketAddr]>) -> io::Result<SocketAddr> {
+    outbounds.resolve_direct_udp(target, resolved).await
 }
 
 #[cfg(test)]
@@ -981,7 +981,7 @@ mod tests {
         );
         let local = Target::new("::ffff:127.0.0.1", 5353).unwrap();
         assert_eq!(
-            direct_udp_peer(&local, &outbounds)
+            direct_udp_peer(&local, &outbounds, None)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -989,7 +989,7 @@ mod tests {
         );
         let remote = Target::new("192.0.2.1", 5353).unwrap();
         assert_eq!(
-            direct_udp_peer(&remote, &outbounds).await.unwrap(),
+            direct_udp_peer(&remote, &outbounds, None).await.unwrap(),
             "192.0.2.1:5353".parse().unwrap()
         );
     }

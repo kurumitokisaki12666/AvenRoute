@@ -589,7 +589,7 @@ async fn handle_socks5_udp(
                 }
                 client_src = Some(src);
                 if let Some((target, payload)) = parse_socks5_udp_packet(&c_buf[..n]) {
-                    let (outbound, effective_target, _) = router.decide_udp(&target).await;
+                    let (outbound, effective_target, resolved) = router.decide_udp(&target).await;
                     if router.outbounds().is_reject(&outbound) {
                         continue;
                     }
@@ -608,7 +608,7 @@ async fn handle_socks5_udp(
                             let _ = client_udp.send_to(&wrapped, src).await;
                         }
                         Ok(None) => {
-                            if let Ok(dest) = router.outbounds().resolve_direct_udp(&effective_target).await {
+                            if let Ok(dest) = router.outbounds().resolve_direct_udp(&effective_target, resolved.as_deref()).await {
                                 let _ = upstream_udp.send_to(payload, dest).await;
                             }
                         }

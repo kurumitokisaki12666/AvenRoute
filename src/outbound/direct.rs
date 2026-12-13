@@ -28,11 +28,15 @@ fn check_local_destination(addr: SocketAddr, blocked_local_ports: &[u16]) -> io:
 }
 
 impl OutboundManager {
-    pub(crate) async fn resolve_direct_udp(&self, target: &Target) -> io::Result<SocketAddr> {
-        let addr = resolve_direct_addrs(target, self.dns())
-            .await?
-            .into_iter()
-            .next()
+    pub(crate) async fn resolve_direct_udp(
+        &self,
+        target: &Target,
+        resolved: Option<&[SocketAddr]>,
+    ) -> io::Result<SocketAddr> {
+        let addr = match resolved {
+            Some(addrs) => addrs.first().copied(),
+            None => resolve_direct_addrs(target, self.dns()).await?.into_iter().next(),
+        }
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no destination addresses"))?;
         check_local_destination(addr, &self.blocked_local_ports)?;
         Ok(addr)
@@ -94,13 +98,13 @@ mod tests {
         let manager = manager();
         for host in ["127.1.2.3", "::1", "::ffff:127.1.2.3", "0.0.0.0", "::"] {
             let target = Target::new(host, 5353).unwrap();
-            let err = manager.resolve_direct_udp(&target).await.unwrap_err();
+            let err = manager.resolve_direct_udp(&target, None).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{host}");
         }
         for (host, port) in [("127.0.0.1", 5354), ("192.0.2.1", 5353)] {
             let target = Target::new(host, port).unwrap();
             assert_eq!(
-                manager.resolve_direct_udp(&target).await.unwrap(),
+                manager.resolve_direct_udp(&target, None).await.unwrap(),
                 SocketAddr::new(host.parse().unwrap(), port)
             );
         }
@@ -110,7 +114,7 @@ mod tests {
     async fn direct_udp_checks_resolved_destinations() {
         let manager = manager();
         let target = Target::new("localhost", 5353).unwrap();
-        let err = manager.resolve_direct_udp(&target).await.unwrap_err();
+        let err = manager.resolve_direct_udp(&target, None).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 

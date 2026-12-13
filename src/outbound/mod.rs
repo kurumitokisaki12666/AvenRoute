@@ -430,14 +430,23 @@ impl OutboundManager {
                 ));
             }
             let hop_target = Target::new(&cfg.server, cfg.port)?;
-            return Box::pin(self.connect_with_depth(dialer, &hop_target, depth + 1)).await;
+            return Box::pin(self.connect_with_depth(dialer, &hop_target, depth + 1, None)).await;
         }
         let tcp = tls::connect_tcp(&cfg.server, cfg.port, &self.dns).await?;
         Ok(Box::new(tcp))
     }
 
     pub async fn connect(&self, name: &str, target: &Target) -> io::Result<BoxStream> {
-        self.connect_with_depth(name, target, 0).await
+        self.connect_routed(name, target, None).await
+    }
+
+    pub(crate) async fn connect_routed(
+        &self,
+        name: &str,
+        target: &Target,
+        resolved: Option<&[std::net::SocketAddr]>,
+    ) -> io::Result<BoxStream> {
+        self.connect_with_depth(name, target, 0, resolved).await
     }
 
     async fn connect_with_depth(
@@ -445,6 +454,7 @@ impl OutboundManager {
         name: &str,
         target: &Target,
         depth: usize,
+        resolved: Option<&[std::net::SocketAddr]>,
     ) -> io::Result<BoxStream> {
         let leaf_name = self.resolve_leaf_name(name);
         let entry = self.lookup_entry(&leaf_name).ok_or_else(|| {
@@ -456,6 +466,9 @@ impl OutboundManager {
 
         match entry {
             OutboundEntry::Direct => {
+                if let Some(addrs) = resolved {
+                    return direct::connect_direct_addrs(addrs, &self.blocked_local_ports).await;
+                }
                 direct::connect_direct(target, &self.dns, &self.blocked_local_ports).await
             }
             OutboundEntry::Reject => Err(io::Error::new(

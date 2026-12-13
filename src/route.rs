@@ -277,6 +277,8 @@ impl Router {
             .domain_name()
             .or_else(|| sniffed.and_then(Target::domain_name));
         let port = effective_target.port();
+        // None = no lookup yet. Some(empty) records failure for this decision
+        // only. Never retry once per rule or dial a different DNS snapshot.
         let mut cached_ips: Option<Vec<SocketAddr>> = effective_target
             .ip()
             .map(|ip| vec![SocketAddr::new(ip, port)]);
@@ -289,7 +291,7 @@ impl Router {
                         crate::mrs::Set::Domains{..}=>host.is_some_and(|h|set.domain(h)),
                         crate::mrs::Set::Ranges(_)=>{
                             if cached_ips.is_none() && !no_resolve {
-                                cached_ips=self.outbounds.dns().resolve(&effective_target.dns_name(),port).await.ok();
+                                cached_ips=Some(self.outbounds.dns().resolve(&effective_target.dns_name(),port).await.unwrap_or_default());
                             }
                             cached_ips.as_ref().is_some_and(|ips|ips.iter().any(|a|set.ip(a.ip())))
                         }
@@ -350,14 +352,9 @@ impl Router {
                         if *no_resolve {
                             continue;
                         }
-                        if let Ok(addrs) = self
-                            .outbounds
-                            .dns()
+                        cached_ips = Some(self.outbounds.dns()
                             .resolve(&effective_target.dns_name(), port)
-                            .await
-                        {
-                            cached_ips = Some(addrs);
-                        }
+                            .await.unwrap_or_default());
                     }
                     if let Some(addrs) = &cached_ips
                         && addrs
@@ -376,14 +373,9 @@ impl Router {
                         if *no_resolve {
                             continue;
                         }
-                        if let Ok(addrs) = self
-                            .outbounds
-                            .dns()
+                        cached_ips = Some(self.outbounds.dns()
                             .resolve(&effective_target.dns_name(), port)
-                            .await
-                        {
-                            cached_ips = Some(addrs);
-                        }
+                            .await.unwrap_or_default());
                     }
                     if let Some(addrs) = &cached_ips
                         && addrs.iter().any(|a| {
@@ -407,7 +399,7 @@ impl Router {
     }
 
     pub async fn connect(&self, target: &Target) -> io::Result<(BoxStream, String)> {
-        let (outbound_name, effective_target, _resolved) = self.decide(target).await;
+        let (outbound_name, effective_target, resolved) = self.decide(target).await;
         if self.outbounds.is_reject(&outbound_name) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -416,7 +408,7 @@ impl Router {
         }
         let stream = self
             .outbounds
-            .connect(&outbound_name, &effective_target)
+            .connect_routed(&outbound_name, &effective_target, resolved.as_deref())
             .await?;
         Ok((stream, outbound_name))
     }

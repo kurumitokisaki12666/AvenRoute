@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from windows_package import verify_filename
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from release_gate import channel, check_remote, verify
@@ -102,6 +103,19 @@ class ReleaseGate(unittest.TestCase):
                     "v0.2.1-rc.0", "v0.2.1-rc.01", "v0.2.1-rc.2.extra", "v0x2x1-rc.3"):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 channel(self.version, tag)
+
+    def test_windows_package_requires_full_label(self):
+        stable = Path("AvenRoute-0.2.2-windows-x86_64.zip")
+        rc = Path("AvenRoute-0.2.2-rc.1-windows-x86_64.zip")
+        for kind, ref, good, bad in [
+            ("branch", "fix/0.2.2-relay-memory", stable, rc),
+            ("tag", "v0.2.2", stable, rc),
+            ("tag", "v0.2.2-rc.1", rc, stable),
+        ]:
+            with self.subTest(ref=ref), patch.dict(os.environ, GITHUB_REF_TYPE=kind, GITHUB_REF_NAME=ref):
+                verify_filename(good, "0.2.2")
+                with self.assertRaises(AssertionError):
+                    verify_filename(bad, "0.2.2")
 
     def test_refuse_divergence(self):
         for position in range(3):

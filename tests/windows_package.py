@@ -10,6 +10,16 @@ import tomllib
 import zipfile
 
 
+def verify_filename(path, version):
+    label = version
+    if os.environ.get("GITHUB_REF_TYPE") == "tag":
+        tag = os.environ["GITHUB_REF_NAME"]
+        assert tag.startswith("v"), "tag must start with v"
+        label = tag[1:]
+    expected = f"AvenRoute-{label}-windows-x86_64.zip"
+    assert path.name == expected, f"expected {expected}, got {path.name}"
+
+
 def test(path):
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(path) as archive:
         root = Path(tmp)
@@ -24,6 +34,7 @@ def test(path):
         data = archive.read(dll.name)
         assert hashlib.sha256(data).hexdigest() == "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
         version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
+        verify_filename(path, version)
         assert subprocess.check_output([exe, "--version"], text=True).strip() == f"AvenRoute {version}"
         for name in ("avenroute.example.toml", "avenroute.example.yaml"):
             config = root / name

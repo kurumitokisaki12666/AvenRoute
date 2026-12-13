@@ -130,6 +130,9 @@ impl ConnectionTracker {
 const RELAY_START: usize = 8 * 1024;
 const RELAY_GROW: usize = 32 * 1024;
 const RELAY_GROW_AFTER: u64 = 256 * 1024;
+// A socket read and write each consume Tokio budget. Leave room for the
+// opposite direction and other tasks even when both sockets stay ready.
+const RELAY_TURNS: usize = 16;
 
 #[derive(PartialEq)]
 enum RelayPhase {
@@ -177,15 +180,23 @@ impl RelayDirection {
         W: AsyncWrite + Unpin,
     {
         // Bound work per direction even for a stream that never returns Pending.
-        for _ in 0..64 {
+        macro_rules! retry {
+            ($result:expr) => {
+                match $result {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                }
+            };
+        }
+        for _ in 0..RELAY_TURNS {
             match self.phase {
                 RelayPhase::Done => return Poll::Ready(Ok(self.total)),
                 RelayPhase::Flush => {
-                    ready!(Pin::new(&mut *dst).poll_flush(cx))?;
+                    retry!(ready!(Pin::new(&mut *dst).poll_flush(cx)));
                     self.phase = RelayPhase::Shutdown;
                 }
                 RelayPhase::Shutdown => {
-                    ready!(Pin::new(&mut *dst).poll_shutdown(cx))?;
+                    retry!(ready!(Pin::new(&mut *dst).poll_shutdown(cx)));
                     self.phase = RelayPhase::Done;
                 }
                 RelayPhase::Copy => {
@@ -197,12 +208,12 @@ impl RelayDirection {
                                 // A buffered upstream may need a flush before it
                                 // can reply to a still-open request stream.
                                 if self.dirty {
-                                    ready!(Pin::new(&mut *dst).poll_flush(cx))?;
+                                    retry!(ready!(Pin::new(&mut *dst).poll_flush(cx)));
                                     self.dirty = false;
                                 }
                                 return Poll::Pending;
                             }
-                            Poll::Ready(result) => result?,
+                            Poll::Ready(result) => retry!(result),
                         }
                         self.pos = 0;
                         self.cap = read.filled().len();
@@ -211,7 +222,7 @@ impl RelayDirection {
                             continue;
                         }
                     }
-                    let n = ready!(Pin::new(&mut *dst).poll_write(cx, &self.buf[self.pos..self.cap]))?;
+                    let n = retry!(ready!(Pin::new(&mut *dst).poll_write(cx, &self.buf[self.pos..self.cap])));
                     if n == 0 {
                         return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                     }
@@ -233,9 +244,16 @@ where
 {
     let mut upload = RelayDirection::new();
     let mut download = RelayDirection::new();
+    let mut down_first = false;
     std::future::poll_fn(|cx| {
-        let up = upload.poll(cx, client, upstream)?;
-        let down = download.poll(cx, upstream, client)?;
+        down_first = !down_first;
+        let (up, down) = if down_first {
+            let down = download.poll(cx, upstream, client)?;
+            (upload.poll(cx, client, upstream)?, down)
+        } else {
+            let up = upload.poll(cx, client, upstream)?;
+            (up, download.poll(cx, upstream, client)?)
+        };
         match (up, down) {
             (Poll::Ready(sent), Poll::Ready(received)) => Poll::Ready(Ok((sent, received))),
             _ => Poll::Pending,
@@ -980,6 +998,56 @@ mod relay_tests {
             d.grow_if_needed();
             assert_eq!(d.buf.len(), RELAY_GROW);
         }
+    }
+
+    #[test]
+    fn relay_bounds_work_even_on_always_ready_streams() {
+        let mut state = RelayDirection::new();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut reader = tokio::io::repeat(1);
+        let mut writer = tokio::io::sink();
+        assert!(state.poll(&mut cx, &mut reader, &mut writer).is_pending());
+        assert!(state.total > 0 && state.total <= 16 * 32768);
+    }
+
+    #[tokio::test]
+    async fn relay_retries_interrupted_io_without_losing_the_tail() {
+        struct Flaky { read: usize, write: usize, flush: usize, close: usize }
+        impl AsyncRead for Flaky {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>)
+                -> Poll<io::Result<()>> {
+                self.read += 1;
+                match self.read {
+                    1 => return Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
+                    2 => buf.put_slice(b"abc"),
+                    _ => {}
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for Flaky {
+            fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8])
+                -> Poll<io::Result<usize>> {
+                self.write += 1;
+                if self.write == 2 { return Poll::Ready(Err(io::ErrorKind::Interrupted.into())); }
+                assert_eq!(data, if self.write == 1 { &b"abc"[..] } else { &b"bc"[..] });
+                Poll::Ready(Ok(if self.write == 1 { 1 } else { 2 }))
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flush += 1;
+                if self.flush == 1 { return Poll::Ready(Err(io::ErrorKind::Interrupted.into())); }
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.close += 1;
+                if self.close == 1 { return Poll::Ready(Err(io::ErrorKind::Interrupted.into())); }
+                Poll::Ready(Ok(()))
+            }
+        }
+        let flaky = || Flaky { read: 0, write: 0, flush: 0, close: 0 };
+        let (mut a, mut b) = (flaky(), flaky());
+        assert_eq!(relay(&mut a, &mut b).await.unwrap(), (3, 3));
+        for side in [a, b] { assert_eq!((side.read, side.write, side.flush, side.close), (3,3,2,2)); }
     }
 
     #[tokio::test]

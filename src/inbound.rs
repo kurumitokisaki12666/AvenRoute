@@ -20,6 +20,7 @@ use crate::route::{Router, Target};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_HEADER_LIMIT: usize = 16384;
+const HANDSHAKE_LOOKAHEAD: usize = 2 * 1024;
 
 type Client = BufReader<TcpStream>;
 
@@ -251,7 +252,10 @@ pub async fn handle(
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let peer_ip = stream.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let mut client = BufReader::new(stream);
+    // This reader lives for the entire tunnel. Large headers are assembled
+    // incrementally up to HTTP_HEADER_LIMIT. Relay reads bypass this smaller
+    // lookahead once any pipelined bytes have been consumed.
+    let mut client = BufReader::with_capacity(HANDSHAKE_LOOKAHEAD, stream);
 
     let effective = match inbound {
         Inbound::Redir => {
@@ -875,6 +879,28 @@ async fn reply_http(client: &mut Client, code: u16) -> io::Result<()> {
 mod relay_tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn relay_preserves_pipelined_payload_after_large_connect_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::with_capacity(HANDSHAKE_LOOKAHEAD, stream);
+        let mut request = format!("CONNECT localhost:80 HTTP/1.1\r\nX-Padding: {}\r\n\r\n",
+                                  "a".repeat(9500)).into_bytes();
+        request.extend_from_slice(b"first payload");
+        sender.write_all(&request).await.unwrap();
+        sender.shutdown().await.unwrap();
+        assert!(matches!(read_http(&mut reader, &[]).await, Ok(HttpRequest::Connect(_))));
+        let (mut upstream, mut peer) = duplex(32);
+        peer.shutdown().await.unwrap();
+        let counts = timeout(Duration::from_secs(5), relay(&mut reader, &mut upstream))
+            .await.unwrap().unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"first payload");
+        assert_eq!(counts, (13, 0));
+    }
 
     #[tokio::test]
     async fn relay_moves_data_in_both_directions() {

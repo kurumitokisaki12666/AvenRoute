@@ -205,7 +205,7 @@ impl WindowsTun {
                 "invalid Windows TUN device name",
             ));
         }
-        let prefixes = windows_route_prefixes(cfg)?;
+        let prefixes = effective_windows_routes(cfg)?;
         let mtu = usize::from(cfg.mtu.unwrap_or(1500).clamp(1280, 1500));
         let path = std::env::current_exe()?.with_file_name("wintun.dll");
         if !path.is_file() {
@@ -270,6 +270,22 @@ impl WindowsTun {
                     "store=active",
                 ],
             )?;
+        }
+        if cfg.auto_route && !prefixes.is_empty() {
+            // Point Wintun IPv4 DNS to 198.18.0.2 so system DNS queries enter TUN and hit dns-hijack
+            let _ = configure_wintun(
+                "IPv4 DNS",
+                [
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    &ipv4_name,
+                    "source=static",
+                    "address=198.18.0.2",
+                    "register=none",
+                    "validate=no",
+                ],
+            );
         }
         let session = adapter
             .start_session(4 * 1024 * 1024)
@@ -348,6 +364,20 @@ impl WindowsTun {
             "Wintun packet stream closed",
         ))
     }
+}
+
+#[cfg(windows)]
+fn effective_windows_routes(cfg: &TunConfig) -> io::Result<std::collections::BTreeSet<ipnet::IpNet>> {
+    if !cfg.auto_route {
+        return Ok(Default::default());
+    }
+    if cfg.route_addresses.is_empty() {
+        let mut split = std::collections::BTreeSet::new();
+        split.insert("0.0.0.0/1".parse().expect("valid split-default CIDR"));
+        split.insert("128.0.0.0/1".parse().expect("valid split-default CIDR"));
+        return Ok(split);
+    }
+    windows_route_prefixes(cfg)
 }
 
 #[cfg(windows)]

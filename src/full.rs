@@ -212,8 +212,12 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     };
 
     #[cfg(windows)]
-    let capture_warnings = if tun_enabled && cfg.tun.auto_route && !cfg.tun.route_addresses.is_empty() {
-        let warnings = tun::validate_capture(&cfg.tun, &cfg, &providers.proxy_sets, check_only, offline).await?;
+    let capture_warnings = if tun_enabled && cfg.tun.auto_route {
+        let warnings = if !cfg.tun.route_addresses.is_empty() {
+            tun::validate_capture(&cfg.tun, &cfg, &providers.proxy_sets, check_only, offline).await?
+        } else {
+            Vec::new()
+        };
         if !check_only { egress::enable()?; }
         for warning in &warnings {
             eprintln!("[warn] {warning}");

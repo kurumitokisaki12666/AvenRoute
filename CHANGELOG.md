@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2 (candidate)
+
+### Breaking changes
+
+- Full builds now reject startup if an entire provider class has no usable
+  entries. Fix the source, filter or cache before restarting. Partial
+  availability still works in compatibility mode. Rejected reloads leave
+  both active policy and existing cache contents intact.
+
+### Relay
+
+- Full TCP relays start with 8 KiB per direction. Each direction independently
+  grows once to 32 KiB after a full read or 256 KiB transferred. A busy tunnel
+  can use 64 KiB for both buffers, compared with 48 KiB previously.
+
 ## 0.2.1 (candidate)
 
 ### Breaking changes

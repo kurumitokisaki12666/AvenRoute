@@ -304,10 +304,16 @@ async fn handle_client(
                 .await;
                 let reply = match result {
                     _ if Instant::now() >= deadline => (504, Some("config reload timed out".to_owned())),
-                    Ok(Ok((new_router, fmt, warns))) => {
-                        if let Ok(mut guard) = state.router.write() {
-                            *guard = new_router;
-                            state.health_check_reload.notify_one();
+                    Ok(Ok(PendingPolicy { router, format: fmt, warnings: warns, caches })) => {
+                        // No cache writes from a timed-out parse can become visible.
+                        // Publish only after the router swap, under the reload permit.
+                        *state.router.write().map_err(|_| io::Error::other("router unavailable"))? = router;
+                        state.health_check_reload.notify_one();
+                        if let Err(err) = work.run(move || {
+                            caches.publish();
+                            Ok(())
+                        }).await {
+                            eprintln!("[warn] provider cache publish: {err}");
                         }
                         if let Ok(mut f) = state.source_format.write() {
                             *f = fmt;
@@ -426,12 +432,19 @@ async fn handle_client(
     }
 }
 
+struct PendingPolicy {
+    router: Arc<Router>,
+    format: String,
+    warnings: Vec<String>,
+    caches: crate::provider::CacheBatch,
+}
+
 async fn reload_router_from_path(
     path: PathBuf,
     state: &ApiState,
     current: Arc<Router>,
     work: &BlockingWork,
-) -> io::Result<(Arc<Router>, String, Vec<String>)> {
+) -> io::Result<PendingPolicy> {
     let (mut cfg, path) = work.run(move || {
         let source = read_bounded_text(&path, MAX_CONFIG_BYTES)?;
         let cfg = crate::config::load_config(Some(&path), &source)?;
@@ -475,7 +488,7 @@ fn build_reload_router(
     base_dir: Option<&Path>,
     blocked_local_ports: Vec<u16>,
     current: Arc<Router>,
-) -> io::Result<(Arc<Router>, String, Vec<String>)> {
+) -> io::Result<PendingPolicy> {
     let dns = Arc::new(current.outbounds().dns().reconfigure(&cfg.dns, &providers.rule_sets, base_dir)?);
     let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir));
     let global_target = if cfg
@@ -512,7 +525,7 @@ fn build_reload_router(
     warnings.extend(providers.warnings);
     warnings.extend(outbounds.warnings.clone());
     warnings.extend(router.warnings.clone());
-    Ok((router, cfg.source_format, warnings))
+    Ok(PendingPolicy { router, format: cfg.source_format, warnings, caches: providers.caches })
 }
 
 fn request_content_length(headers: &[httparse::Header<'_>]) -> Result<usize, &'static str> {

@@ -774,6 +774,8 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
             Err(_) => warnings.push(format!("skipped malformed {label}")),
         }
     }
+    let declared_proxies = !yaml.proxy_providers.is_empty();
+    let declared_rules = !yaml.rule_providers.is_empty();
     let mut proxy_providers = BTreeMap::new();
     for (name, item) in yaml.proxy_providers {
         match serde_yaml::from_value::<ProxyProviderConfig>(item) {
@@ -792,6 +794,16 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
             }
             Err(_) if strict => return Err(strict_policy_error(format!("malformed rule-provider `{name}`"))),
             Err(err) => warnings.push(format!("skipped malformed rule-provider `{name}`: {err}")),
+        }
+    }
+
+    for (missing, kind) in [
+        (declared_proxies && proxy_providers.is_empty(), "proxy-providers"),
+        (declared_rules && rule_providers.is_empty(), "rule-providers"),
+    ] {
+        if missing {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("no usable entries from {kind}: all definitions malformed")));
         }
     }
 

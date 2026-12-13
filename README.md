@@ -54,13 +54,14 @@ an enabled DNS listener or TUN. Empty files no longer open port 7890 by default.
 Checks may fetch up to four providers concurrently and resolve TUN hosts. The
 overall timeout defaults to 30 seconds. Use positive whole seconds to override it.
 A download has 15 seconds before cache fallback. Checks never update caches.
-For each configured provider class (proxies and rules), `--check` and policy
-reload require at least one nonempty set before deduplication. A working rule
-list cannot mask an outage of all proxy sources. With no usable set the check
-exits nonzero and a reload returns HTTP 400 without replacing the live policy.
-Compatibility mode permits partial failures with warnings. Ordinary startup
-retains best-effort loading. Use `strict-routing: true` to reject provider
-failures even on startup. With `--offline`,
+For each declared provider class (proxies and rules), preflight, startup and
+reload require at least one nonempty set before name deduplication. Since
+0.2.2 a complete outage of either class also blocks ordinary startup. Partial
+failures warn in compatibility mode. Use `strict-routing: true` to reject them.
+Failed reloads preserve the live policy and existing caches. Downloads are
+staged during validation. After policy acceptance each cache is replaced
+individually, with a warning on disk errors. This does not provide crash
+atomicity across multiple files. With `--offline`,
 only local files and existing HTTP provider caches at `path` are read. Missing
 provider files and TUN endpoints requiring DNS fail the check. Neither check flag
 changes normal startup. OpenWrt has its own local-only validation command.

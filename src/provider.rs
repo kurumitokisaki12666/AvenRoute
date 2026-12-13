@@ -82,7 +82,36 @@ pub(crate) fn read_bounded_text(path: &Path, limit: usize) -> io::Result<String>
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn write_provider_cache(path:&Path, bytes:&[u8])->io::Result<()> {
+// Only a successfully published policy may replace its offline cache.
+// Failed validation, cancellation and deadline expiry all drop the staged file.
+struct StagedCache {
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for StagedCache {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CacheBatch(Vec<StagedCache>);
+
+impl CacheBatch {
+    pub(crate) fn publish(self) {
+        for mut file in self.0 {
+            match fs::rename(&file.tmp, &file.path) {
+                Ok(()) => file.tmp.clear(),
+                Err(e) => eprintln!("[warn] provider cache update failed: {e}"),
+            }
+        }
+    }
+}
+
+fn stage_cache(path:&Path, bytes:&[u8])->io::Result<StagedCache> {
     if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
     if let Ok(metadata)=fs::symlink_metadata(path){require_regular(metadata)?;}
     let tmp=path.with_extension(format!("cache-{:016x}.tmp",rand::random::<u64>()));
@@ -93,14 +122,11 @@ fn write_provider_cache(path:&Path, bytes:&[u8])->io::Result<()> {
         options.mode(0o600);
     }
     let mut file=options.open(&tmp)?;
-    let result=(||{
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp,path)
-    })();
-    if result.is_err(){let _=fs::remove_file(tmp);}
-    result
+    let staged = StagedCache { tmp, path: path.to_owned() };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    result?;
+    Ok(staged)
 }
 
 #[derive(Deserialize)]
@@ -110,6 +136,7 @@ struct RuleProviderPayload {
 }
 
 pub struct LoadedProviders {
+    pub(crate) caches: CacheBatch,
     pub proxy_sets: HashMap<String, Vec<ProxyConfig>>,
     pub rule_sets: HashMap<String, Vec<RawRule>>,
     pub warnings: Vec<String>,
@@ -158,6 +185,7 @@ pub(crate) async fn load_all_with_work(
 ) -> io::Result<LoadedProviders> {
     if proxy_providers.is_empty() && rule_providers.is_empty() {
         return Ok(LoadedProviders {
+            caches: CacheBatch::default(),
             proxy_sets: HashMap::new(),
             rule_sets: HashMap::new(),
             warnings: Vec::new(),
@@ -182,7 +210,7 @@ pub(crate) async fn load_all_with_work(
         Nodes(Vec<ProxyConfig>, Vec<String>),
         Rules(Vec<RawRule>),
     }
-    type Load<'a> = (&'static str, &'a str, io::Result<Batch>);
+    type Load<'a> = (&'static str, &'a str, io::Result<(Batch, Option<StagedCache>)>);
     let mut jobs: Vec<BoxFuture<'_, Load<'_>>> = Vec::new();
     let client = &client;
     for (name, cfg) in proxy_providers {
@@ -191,6 +219,9 @@ pub(crate) async fn load_all_with_work(
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
                 cfg.path.as_deref(), base_dir, work, move |bytes| {
                     let (nodes, skipped) = parse_proxy_provider(text(bytes)?, filter.as_deref(), strict)?;
+                    if nodes.is_empty() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "no nodes match filter"));
+                    }
                     Ok(Batch::Nodes(nodes, skipped))
                 }).await;
             ("proxy-provider", name.as_str(), result)
@@ -225,15 +256,16 @@ pub(crate) async fn load_all_with_work(
 
     // Check mode never writes caches. Keep runtime writes serialized, including
     // when different providers intentionally share a cache path.
+    let mut caches = CacheBatch::default();
     let mut results = stream::iter(jobs).buffered(if work.check_only { 4 } else { 1 });
     while let Some((kind, name, result)) = results.next().await {
-        match result {
+        match result.map(|(batch, cache)| {
+            caches.0.extend(cache);
+            batch
+        }) {
             Ok(Batch::Nodes(nodes, skipped)) => {
                 warnings.extend(skipped.into_iter().map(|label|
                     format!("proxy-provider `{name}`: skipped malformed {label}")));
-                if nodes.is_empty() {
-                    warnings.push(format!("proxy-provider `{name}`: no nodes match filter"));
-                }
                 proxy_sets.insert(name.to_owned(), nodes);
             }
             Ok(Batch::Rules(rules)) => { rule_sets.insert(name.to_owned(), rules); }
@@ -245,6 +277,7 @@ pub(crate) async fn load_all_with_work(
     }
 
     Ok(LoadedProviders {
+        caches,
         proxy_sets,
         rule_sets,
         warnings,
@@ -258,7 +291,7 @@ fn text(bytes:&[u8])->io::Result<&str>{
 async fn fetch_provider_content<T:Send+'static>(
     client:&reqwest::Client, kind:&str,url:Option<&str>,path:Option<&str>,base:Option<&Path>,
     work:&BlockingWork,parse:impl Fn(&[u8])->io::Result<T>+Send+'static
-)->io::Result<T>{
+)->io::Result<(T, Option<StagedCache>)>{
     let cache=path.map(|p|resolve_path(p,base));
     let remote=if work.offline && kind.eq_ignore_ascii_case("http") {
         None
@@ -275,8 +308,12 @@ async fn fetch_provider_content<T:Send+'static>(
         if let Some(download)=remote{
             match download.and_then(|bytes|Ok((parse(&bytes)?,bytes))){
                 Ok((value,bytes))=>{
-                    if !check_only && let Some(path)=cache && let Err(e)=write_provider_cache(&path,&bytes){eprintln!("[warn] provider cache: {e}")}
-                    return Ok(value)
+                    let staged = cache.filter(|_| !check_only).and_then(|path| {
+                        stage_cache(&path, &bytes).inspect_err(|e| {
+                            eprintln!("[warn] provider cache staging failed: {e}");
+                        }).ok()
+                    });
+                    return Ok((value, staged))
                 }
                 Err(e)=>{
                     if !cache.as_ref().is_some_and(|p|p.is_file()){return Err(e)}
@@ -285,7 +322,7 @@ async fn fetch_provider_content<T:Send+'static>(
             }
         }
         let path=cache.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"file provider missing path"))?;
-        parse(&read_bounded_file(&path,MAX_PROVIDER_BYTES)?)
+        parse(&read_bounded_file(&path,MAX_PROVIDER_BYTES)?).map(|value| (value, None))
     }).await
 }
 

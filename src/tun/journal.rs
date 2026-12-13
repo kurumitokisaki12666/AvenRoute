@@ -93,9 +93,16 @@ impl Journal {
             }
             Err(error) => {
                 // A removed interface takes its active routes with it.
-                if !matches!(error, wintun::Error::Io(ref err) if matches!(err.raw_os_error(),Some(2 | 1168))) {
+                // wintun 0.5 returns a non-Io error ("WintunOpenAdapter failed")
+                // when the previous adapter was already destroyed on process exit.
+                let adapter_gone = matches!(
+                    error,
+                    wintun::Error::Io(ref err) if matches!(err.raw_os_error(), Some(2 | 1168))
+                ) || error.to_string().contains("WintunOpenAdapter failed");
+                if !adapter_gone {
                     return Err(io::Error::other(error));
                 }
+                eprintln!("[info] stale TUN journal cleared (previous adapter already removed)");
             }
         }
         fs::remove_file(&self.path)?;

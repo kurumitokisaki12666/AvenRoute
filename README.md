@@ -27,12 +27,12 @@ Prebuilt packages are on the [Releases page](https://github.com/kurumitokisaki12
 
 | Package | What it is |
 | --- | --- |
-| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (unsigned in 0.3.1) |
+| `AvenRoute-<version>-windows-x86_64.zip` | Windows x64 core (`AvenRoute.exe`), Wintun, licenses and example configurations (unsigned in 0.3.2) |
 | `AvenRoute-<version>-windows-x86_64-unsigned-test.zip` | Windows x64 **unsigned test build** — see the warning below |
 | `AvenRoute-<version>-openwrt-mipsel_24kc.tar.gz` | OpenWrt router build (file-tree archive, not firmware) plus `OPENWRT.md` |
 | `AvenRoute-<version>-source.zip` | Source snapshot for building and review |
 
-> **Unsigned Windows executable.** Version 0.3.1 has no Authenticode signature. Windows may report an unknown publisher. Use the official GitHub release, compare SHA-256 before use and keep security checks enabled. The checksum verifies the downloaded bytes against the published file. It does not authenticate a publisher. Leave pinned client binaries in place.
+> **Unsigned Windows executable.** Version 0.3.2 has no Authenticode signature. Windows may report an unknown publisher. Use the official GitHub release, compare SHA-256 before use and keep security checks enabled. The checksum verifies the downloaded bytes against the published file. It does not authenticate a publisher. Leave pinned client binaries in place.
 
 If you want a graphical client instead of the bare core, use [Kazenlo](https://github.com/kurumiZafkiel12/Kazenlo), the Windows desktop controller built around AvenRoute.
 
@@ -202,6 +202,38 @@ Transport details worth knowing:
 - **Bootstrap** — numeric UDP entries in `default-nameserver` resolve upstream hostnames; without them the system resolver is used. Write `system` explicitly in a policy or upstream list if you want the system resolver, and set `dns.system-resolver-fallback: false` to disable system DNS fallback.
 - **Local DNS service** — `dns.enable: true` with `dns.listen: 127.0.0.1:1053` (nested YAML keys) serves UDP/TCP DNS locally, including Fake-IP answers.
 
+#### Low-latency DIRECT routing (0.3.2)
+
+The first matching rule still wins. Put trusted domain rules before IP rules
+only when those domains should take precedence. DNS policy chooses the
+resolver, not the outbound. For example, merge this fragment into an existing
+configuration, retaining your normal DNS servers and final routing rules.
+Only use resolvers you trust. The two example servers receive plaintext DNS.
+
+    dns:
+      enable: true
+      nameserver-policy:
+        "+.cn": ["223.5.5.5", "119.29.29.29"]
+        "+.jd.com": ["223.5.5.5", "119.29.29.29"]
+    rules:
+      - DOMAIN-SUFFIX,cn,DIRECT
+      - DOMAIN-SUFFIX,jd.com,DIRECT
+      # ... existing IP rules and final MATCH ...
+
+No country list or new resolver is activated by default. A slow DNS server
+can trigger a second query after 150 ms within its tier, to the adjacent
+server of the same transport. Place a standby-only resolver in fallback
+instead. Policy queries never spill into the main list. The first usable
+reply wins, so use peers with equivalent answers and privacy settings.
+
+For direct TCP, a known destination can proceed after a 40 ms grace period
+for the other address family. Partial results are not cached. IP-based
+routing still waits for both families or their normal error/timeout.
+Direct dials alternate address families at 250 ms intervals, at most three
+in flight, with 2.5 seconds per attempt. The loopback test simulates a
+slow resolver and verifies the data path, rule order and query counts.
+It does not measure ISP latency or require TUN.
+
 ### Clash External Controller API
 
 Set `external-controller` (and `secret`) to enable the CORS-enabled Clash REST API, compatible with MetaCubeXD / Yacd:
@@ -253,6 +285,7 @@ The `openwrt` feature produces a reduced core for `mipsel_24kc` routers: Shadows
 cargo test
 cargo build --release
 python tests/smoke.py target/release/AvenRoute.exe
+python tests/direct_latency.py target/release/AvenRoute.exe
 ```
 
 Optional variants:
@@ -337,7 +370,7 @@ Explicit file paths remain the operator's responsibility.
 
 ## Status and limitations
 
-The 0.3.1 release targets the full user-space proxy core. Windows TUN is
+The 0.3.2 release targets the full user-space proxy core. Windows TUN is
 experimental. Administrator-level route capture and recovery on physical
 hardware are outside the validated scope. See [WINDOWS-TUN.md](WINDOWS-TUN.md)
 before enabling it. OpenWrt device compatibility requires separate testing.

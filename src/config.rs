@@ -744,10 +744,21 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     let socks5 = yaml.socks_port.map(|p| SocketAddr::new(bind_ip, p));
     let http_connect = yaml.port.map(|p| SocketAddr::new(bind_ip, p));
 
-    let redir = yaml.redir_port.map(|p| SocketAddr::new(bind_ip,p));
-    if redir.is_some_and(|a| !cfg!(target_os="linux") || !a.is_ipv4() || a.port()==0) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,"redir-port requires Linux IPv4 TCP"));
-    }
+    let redir = if cfg!(target_os = "linux") {
+        let addr = yaml.redir_port.map(|p| SocketAddr::new(bind_ip, p));
+        if addr.is_some_and(|a| !a.is_ipv4() || a.port() == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "redir-port requires Linux IPv4 TCP",
+            ));
+        }
+        addr
+    } else {
+        if yaml.redir_port.is_some() {
+            warnings.push("redir-port is ignored on this platform".to_owned());
+        }
+        None
+    };
     let mode = match yaml.mode.as_deref() {
         Some(raw) => match RouteMode::parse(raw) {
             Some(mode) => mode,

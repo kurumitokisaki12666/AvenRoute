@@ -540,6 +540,8 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
             warnings: RwLock::new(all_warnings),
             listeners,
             active_tun: tun_enabled.then_some(cfg.tun),
+            tun_task: std::sync::Mutex::new(None),
+            tun_active: std::sync::atomic::AtomicBool::new(false),
             blocked_local_ports,
         });
         servers.spawn(async move { api::serve(l, state).await });

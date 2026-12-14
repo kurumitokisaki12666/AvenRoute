@@ -40,6 +40,8 @@ pub struct ApiState {
     pub blocked_local_ports: Vec<u16>,
     pub listeners: [Option<SocketAddr>; 6],
     pub active_tun: Option<crate::config::TunConfig>,
+    pub tun_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    pub tun_active: std::sync::atomic::AtomicBool,
 }
 
 impl ApiState {
@@ -266,7 +268,8 @@ async fn handle_client(
                         "strict-routing": router.strict_routing(),
                         "warnings": warns,
                         "tun": {
-                            "enabled": state.active_tun.is_some(),
+                            "enabled": state.active_tun.is_some()
+                                || state.tun_active.load(std::sync::atomic::Ordering::Relaxed),
                             "route-address": state.active_tun.as_ref()
                                 .filter(|tun| tun.auto_route)
                                 .map(|tun| tun.route_addresses.as_slice()).unwrap_or_default(),
@@ -372,6 +375,63 @@ async fn handle_client(
             }
             ("DELETE", "/stats/policies") => {
                 state.tracker.reset_policies();
+                write_empty(&mut stream, 204).await
+            }
+            ("POST", "/tun/attach") => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let payload = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+                    let sock = payload
+                        .get("sock")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("@kazenlo_tun_fd");
+                    let mtu = payload
+                        .get("mtu")
+                        .and_then(Value::as_u64)
+                        .map(|m| m.clamp(576, 65_535) as u16)
+                        .unwrap_or(1500);
+                    let mut tun_cfg = crate::config::TunConfig::default();
+                    tun_cfg.enable = true;
+                    tun_cfg.device = Some(format!("fd-sock:{sock}"));
+                    tun_cfg.mtu = Some(mtu);
+                    tun_cfg.auto_route = false;
+                    tun_cfg.dns_hijack = vec!["any:53".to_owned()];
+                    tun_cfg.sniff_tcp = true;
+                    if let Ok(mut slot) = state.tun_task.lock()
+                        && let Some(old) = slot.take()
+                    {
+                        old.abort();
+                    }
+                    let router = Arc::clone(&state.router);
+                    let tracker = Arc::clone(&state.tracker);
+                    let state_bg = Arc::clone(&state);
+                    state.tun_active.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let handle = tokio::spawn(async move {
+                        if let Err(err) = crate::tun::start_tun(tun_cfg, router, tracker).await {
+                            eprintln!("[tun] dynamic attach ended: {err}");
+                        }
+                        state_bg.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                    })
+                    .abort_handle();
+                    if let Ok(mut slot) = state.tun_task.lock() {
+                        *slot = Some(handle);
+                    }
+                    write_json(&mut stream, 200, &json!({ "enabled": true, "device": "android-vpn" })).await
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    write_json(&mut stream, 501, &json!({ "message": "dynamic TUN attach is only supported on Linux/Android" })).await
+                }
+            }
+            ("POST", "/tun/detach") => {
+                if let Ok(mut slot) = state.tun_task.lock()
+                    && let Some(old) = slot.take()
+                {
+                    old.abort();
+                }
+                state.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_empty(&mut stream, 204).await
             }
             _ if path.starts_with("/proxies/") => {
@@ -817,6 +877,8 @@ mod tests {
             blocked_local_ports: vec![],
             listeners: [None; 6],
             active_tun: None,
+            tun_task: std::sync::Mutex::new(None),
+            tun_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

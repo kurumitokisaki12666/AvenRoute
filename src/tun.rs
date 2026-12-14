@@ -699,6 +699,7 @@ async fn run_data_plane(
 
     let udp_slots = Arc::new(Semaphore::new(512));
     let direct_flows = udp_flow::FlowPool::default();
+    let proxy_flows = udp_flow::ProxyFlowPool::default();
     let mut timer = Box::pin(sleep(Duration::ZERO));
     while let Some(packet) = tokio::select! {
         packet = poll_fn(&mut receive) => packet?,
@@ -784,6 +785,7 @@ async fn run_data_plane(
         let tracker = Arc::clone(&tracker);
         let send = send.clone();
         let direct_flows = direct_flows.clone();
+        let proxy_flows = proxy_flows.clone();
         let UdpDatagram {
             source,
             destination,
@@ -807,6 +809,31 @@ async fn run_data_plane(
             };
             let (outbound, effective, resolved) = router.decide_udp(&target).await;
             let leaf_name = router.outbounds().resolve_leaf_name(&outbound);
+            if let Some(proxy_cfg) = router.outbounds().lookup_persistent_udp_proxy(&outbound) {
+                tracker.add_policy_traffic(&leaf_name, payload.len() as u64, 0);
+                let key = udp_flow::ProxyFlowKey {
+                    source,
+                    destination,
+                    outbound: leaf_name.clone(),
+                    generation: Arc::as_ptr(&router) as usize,
+                };
+                let flow_leaf = leaf_name.clone();
+                let dns = Arc::clone(router.outbounds().dns());
+                proxy_flows.send(key, proxy_cfg, effective, dns, payload, move |reply| {
+                    if !shared_router
+                        .read()
+                        .is_ok_and(|current| Arc::ptr_eq(&current, &router))
+                    {
+                        return false;
+                    }
+                    tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
+                    if let Some(raw) = udp_reply(destination, source, reply, mtu) {
+                        send(raw);
+                    }
+                    true
+                });
+                return;
+            }
             let reply = match router
                 .outbounds()
                 .exchange_udp(&outbound, &effective, payload)

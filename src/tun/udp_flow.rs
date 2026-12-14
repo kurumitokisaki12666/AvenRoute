@@ -86,6 +86,48 @@ async fn run_flow(
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ProxyFlowKey {
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub outbound: String,
+    pub generation: usize,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProxyFlowPool(Arc<Mutex<HashMap<ProxyFlowKey, mpsc::Sender<Vec<u8>>>>>);
+
+impl ProxyFlowPool {
+    pub(super) fn send(
+        &self,
+        key: ProxyFlowKey,
+        cfg: crate::config::ProxyConfig,
+        target: crate::route::Target,
+        dns: Arc<crate::dns::DnsResolver>,
+        payload: &[u8],
+        reply: impl FnMut(&[u8]) -> bool + Send + 'static,
+    ) {
+        let mut flows = self.0.lock().unwrap();
+        if let Some(tx) = flows.get(&key) {
+            match tx.try_send(payload.to_vec()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => (),
+            }
+        }
+        flows.retain(|_, tx| !tx.is_closed());
+        if flows.len() >= MAX_FLOWS {
+            return;
+        }
+        let (tx, rx) = mpsc::channel(QUEUE_SIZE);
+        if tx.try_send(payload.to_vec()).is_ok() {
+            flows.insert(key, tx);
+            tokio::spawn(async move {
+                let _ = crate::outbound::udp::run_udp_session(&cfg, target, &dns, rx, reply).await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

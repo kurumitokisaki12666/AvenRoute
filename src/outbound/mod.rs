@@ -387,6 +387,14 @@ impl OutboundManager {
         })
     }
 
+    pub fn lookup_persistent_udp_proxy(&self, name: &str) -> Option<ProxyConfig> {
+        let leaf_name = self.resolve_leaf_name(name);
+        match self.lookup_entry(&leaf_name)? {
+            OutboundEntry::Proxy(cfg) if udp::supports_persistent_udp(cfg) => Some(cfg.clone()),
+            _ => None,
+        }
+    }
+
     pub async fn exchange_udp(
         &self,
         name: &str,

@@ -29,6 +29,142 @@ use crate::route::Target;
 use super::{transport::Transport, vmess};
 
 const UDP_PROXY_TIMEOUT: Duration = Duration::from_secs(6);
+const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
+
+/// Returns true if this proxy protocol supports persistent bidirectional UDP
+/// sessions (essential for real-time mobile/PC games, STUN, and voice chat).
+pub fn supports_persistent_udp(cfg: &ProxyConfig) -> bool {
+    matches!(
+        cfg.proxy_type.trim().to_ascii_lowercase().as_str(),
+        "ss" | "shadowsocks" | "hysteria2" | "hy2"
+    )
+}
+
+/// Runs a persistent bidirectional UDP session for a single (src, dst) flow
+/// over Shadowsocks or Hysteria2, avoiding per-packet handshakes and allowing
+/// continuous multi-packet server pushes.
+pub async fn run_udp_session(
+    cfg: &ProxyConfig,
+    target: Target,
+    dns: &DnsResolver,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mut on_reply: impl FnMut(&[u8]) -> bool,
+) -> io::Result<()> {
+    super::check_udp_enabled(cfg)?;
+    super::check_dialer_proxy(cfg, true)?;
+    let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
+    match ptype.as_str() {
+        "ss" | "shadowsocks" => {
+            let cipher = SsCipher::parse(cfg.cipher.as_deref().unwrap_or("aes-256-gcm"))?;
+            let password = cfg.password.as_deref().unwrap_or_default();
+            let addrs = dns.resolve(&cfg.server, cfg.port).await?;
+            let remote = *addrs
+                .first()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no SS server address"))?;
+            let bind = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+            let sock = UdpSocket::bind(bind).await?;
+            crate::egress::bind(&sock, remote)?;
+            sock.connect(remote).await?;
+
+            let mut buf = vec![0u8; 65_535];
+            let idle = tokio::time::sleep(UDP_SESSION_IDLE);
+            tokio::pin!(idle);
+            loop {
+                tokio::select! {
+                    _ = &mut idle => break,
+                    pkt = rx.recv() => {
+                        let Some(payload) = pkt else { break };
+                        let sealed = seal_ss_udp_packet(cipher, password, &target, &payload)?;
+                        if !matches!(timeout(Duration::from_secs(4), sock.send(&sealed)).await, Ok(Ok(_))) {
+                            break;
+                        }
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                    }
+                    res = sock.recv(&mut buf) => {
+                        let Ok(n) = res else { break };
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                        if let Ok(plain) = open_ss_udp_packet(cipher, password, &buf[..n]) {
+                            if !on_reply(&plain) { break; }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "hysteria2" | "hy2" => {
+            let password = cfg.password.as_deref().unwrap_or_default();
+            let alpn = if cfg.alpn.is_empty() {
+                vec!["h3".to_owned()]
+            } else {
+                cfg.alpn.clone()
+            };
+            let (_ep, conn) = dial_quic(
+                &cfg.server,
+                cfg.port,
+                cfg.sni.as_deref(),
+                cfg.skip_cert_verify,
+                &alpn,
+                dns,
+            )
+            .await?;
+
+            let mut ctrl = conn.open_uni().await.map_err(io::Error::other)?;
+            ctrl.write_all(&[0x00, 0x04, 0x00]).await?;
+            let (mut auth_s, mut auth_r) = conn.open_bi().await.map_err(io::Error::other)?;
+            let mut qpack = vec![0x00, 0x00, 0xD4, 0xD7, 0x50, 8];
+            qpack.extend_from_slice(b"hysteria");
+            qpack.extend_from_slice(&[0x51, 5]);
+            qpack.extend_from_slice(b"/auth");
+            qpack.extend_from_slice(&[0x27, 6]);
+            qpack.extend_from_slice(b"hysteria-auth");
+            qpack.push(password.len() as u8);
+            qpack.extend_from_slice(password.as_bytes());
+            let mut frame = Vec::new();
+            encode_quic_varint(0x01, &mut frame);
+            encode_quic_varint(qpack.len() as u64, &mut frame);
+            frame.extend_from_slice(&qpack);
+            auth_s.write_all(&frame).await?;
+            let _ = auth_s.finish();
+            let _ = timeout(Duration::from_secs(5), auth_r.read_to_end(2048)).await;
+
+            let session_id: u32 = rand::random::<u32>().max(1);
+            let mut pkt_id: u16 = 1;
+            let idle = tokio::time::sleep(UDP_SESSION_IDLE);
+            tokio::pin!(idle);
+            loop {
+                tokio::select! {
+                    _ = &mut idle => break,
+                    pkt = rx.recv() => {
+                        let Some(payload) = pkt else { break };
+                        let dgram = build_hysteria2_udp_datagram(session_id, pkt_id, &target, &payload);
+                        pkt_id = pkt_id.wrapping_add(1).max(1);
+                        if conn.send_datagram(dgram.into()).is_err() {
+                            break;
+                        }
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                    }
+                    res = conn.read_datagram() => {
+                        let Ok(resp) = res else { break };
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                        if resp.len() >= 9
+                            && let Ok((addr_len, vlen)) = decode_quic_varint_slice(&resp[8..])
+                        {
+                            let start = 8 + vlen + (addr_len as usize);
+                            if start <= resp.len() && !on_reply(&resp[start..]) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent UDP session not supported for this proxy type",
+        )),
+    }
+}
 
 /// Send a single UDP datagram through an upstream proxy and await its reply (UDP-over-Proxy).
 pub async fn exchange_udp_via_proxy(

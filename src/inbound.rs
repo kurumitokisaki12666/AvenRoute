@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -41,13 +41,86 @@ struct ActiveConn {
     network: &'static str,
     upload: Arc<AtomicU64>,
     download: Arc<AtomicU64>,
+    flushed_up: Arc<AtomicU64>,
+    flushed_down: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct PolicyStats {
+    upload: u64,
+    download: u64,
+    peak_up_bps: u64,
+    peak_down_bps: u64,
+    connections: u64,
+    sec_epoch: u64,
+    sec_up: u64,
+    sec_down: u64,
+    hourly_epoch: [u64; 24],
+    hourly_bytes: [u64; 24],
+}
+
+impl PolicyStats {
+    fn record_bytes(&mut self, up: u64, down: u64, now_secs: u64) {
+        if up == 0 && down == 0 {
+            return;
+        }
+        self.upload = self.upload.saturating_add(up);
+        self.download = self.download.saturating_add(down);
+
+        if self.sec_epoch != now_secs {
+            self.sec_epoch = now_secs;
+            self.sec_up = up;
+            self.sec_down = down;
+        } else {
+            self.sec_up = self.sec_up.saturating_add(up);
+            self.sec_down = self.sec_down.saturating_add(down);
+        }
+        if self.sec_up > self.peak_up_bps {
+            self.peak_up_bps = self.sec_up;
+        }
+        if self.sec_down > self.peak_down_bps {
+            self.peak_down_bps = self.sec_down;
+        }
+
+        let hour_epoch = now_secs / 3600;
+        let slot = (hour_epoch % 24) as usize;
+        if self.hourly_epoch[slot] != hour_epoch {
+            self.hourly_epoch[slot] = hour_epoch;
+            self.hourly_bytes[slot] = 0;
+        }
+        self.hourly_bytes[slot] = self.hourly_bytes[slot]
+            .saturating_add(up)
+            .saturating_add(down);
+    }
+
+    fn ordered_hourly(&self, now_hour_epoch: u64) -> [u64; 24] {
+        // Returns 24 buckets ending at `now_hour_epoch` (index 23 = current hour, 0 = 23h ago).
+        let mut out = [0u64; 24];
+        for i in 0..24u64 {
+            let target_epoch = now_hour_epoch.saturating_sub(23 - i);
+            let slot = (target_epoch % 24) as usize;
+            if self.hourly_epoch[slot] == target_epoch {
+                out[i as usize] = self.hourly_bytes[slot];
+            }
+        }
+        out
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct ConnectionTracker {
     next_id: AtomicU64,
+    started_at_ms: AtomicU64,
     upload_total: AtomicU64,
     download_total: AtomicU64,
     active: RwLock<HashMap<u64, ActiveConn>>,
+    policies: RwLock<HashMap<String, PolicyStats>>,
     cancel_tx: tokio::sync::watch::Sender<u64>,
 }
 
@@ -56,9 +129,11 @@ impl ConnectionTracker {
         let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             next_id: AtomicU64::new(1),
+            started_at_ms: AtomicU64::new(unix_now_ms()),
             upload_total: AtomicU64::new(0),
             download_total: AtomicU64::new(0),
             active: RwLock::new(HashMap::new()),
+            policies: RwLock::new(HashMap::new()),
             cancel_tx,
         }
     }
@@ -72,6 +147,56 @@ impl ConnectionTracker {
         }
     }
 
+    pub(crate) fn add_policy_traffic(&self, policy: &str, up: u64, down: u64) {
+        self.add_traffic(up, down);
+        if up == 0 && down == 0 {
+            return;
+        }
+        let now_secs = unix_now_ms() / 1000;
+        if let Ok(mut policies) = self.policies.write() {
+            policies
+                .entry(policy.to_owned())
+                .or_default()
+                .record_bytes(up, down, now_secs);
+        }
+    }
+
+    fn flush_active_into_policies(&self) {
+        let deltas: Vec<(String, u64, u64)> = self
+            .active
+            .read()
+            .map(|map| {
+                map.values()
+                    .filter_map(|c| {
+                        let cur_up = c.upload.load(Ordering::Relaxed);
+                        let cur_down = c.download.load(Ordering::Relaxed);
+                        let prev_up = c.flushed_up.swap(cur_up, Ordering::Relaxed);
+                        let prev_down = c.flushed_down.swap(cur_down, Ordering::Relaxed);
+                        let du = cur_up.saturating_sub(prev_up);
+                        let dd = cur_down.saturating_sub(prev_down);
+                        if du > 0 || dd > 0 {
+                            Some((c.outbound.clone(), du, dd))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if deltas.is_empty() {
+            return;
+        }
+        let now_secs = unix_now_ms() / 1000;
+        if let Ok(mut policies) = self.policies.write() {
+            for (name, du, dd) in deltas {
+                policies
+                    .entry(name)
+                    .or_default()
+                    .record_bytes(du, dd, now_secs);
+            }
+        }
+    }
+
     fn register(
         &self,
         target: &Target,
@@ -81,6 +206,9 @@ impl ConnectionTracker {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let upload = Arc::new(AtomicU64::new(0));
         let download = Arc::new(AtomicU64::new(0));
+        if let Ok(mut policies) = self.policies.write() {
+            policies.entry(outbound.to_owned()).or_default().connections += 1;
+        }
         if let Ok(mut map) = self.active.write() {
             let cancel = self.cancel_tx.subscribe();
             map.insert(
@@ -93,6 +221,8 @@ impl ConnectionTracker {
                     network,
                     upload: Arc::clone(&upload),
                     download: Arc::clone(&download),
+                    flushed_up: Arc::new(AtomicU64::new(0)),
+                    flushed_down: Arc::new(AtomicU64::new(0)),
                 },
             );
             return (id, cancel, upload, download);
@@ -101,16 +231,81 @@ impl ConnectionTracker {
     }
 
     fn unregister(&self, id: u64) {
-        if let Ok(mut map) = self.active.write() {
-            map.remove(&id);
+        let removed = self.active.write().ok().and_then(|mut map| map.remove(&id));
+        if let Some(c) = removed {
+            let cur_up = c.upload.load(Ordering::Relaxed);
+            let cur_down = c.download.load(Ordering::Relaxed);
+            let prev_up = c.flushed_up.swap(cur_up, Ordering::Relaxed);
+            let prev_down = c.flushed_down.swap(cur_down, Ordering::Relaxed);
+            let du = cur_up.saturating_sub(prev_up);
+            let dd = cur_down.saturating_sub(prev_down);
+            if du > 0 || dd > 0 {
+                let now_secs = unix_now_ms() / 1000;
+                if let Ok(mut policies) = self.policies.write() {
+                    policies
+                        .entry(c.outbound)
+                        .or_default()
+                        .record_bytes(du, dd, now_secs);
+                }
+            }
         }
     }
 
     pub fn clear_active(&self) {
+        self.flush_active_into_policies();
         if let Ok(mut map) = self.active.write() {
             map.clear();
             self.cancel_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
+    }
+
+    pub fn reset_policies(&self) {
+        self.flush_active_into_policies();
+        if let Ok(mut policies) = self.policies.write() {
+            policies.clear();
+        }
+        self.started_at_ms.store(unix_now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn snapshot_policies(&self) -> Value {
+        self.flush_active_into_policies();
+        let now_secs = unix_now_ms() / 1000;
+        let now_hour_epoch = now_secs / 3600;
+        let mut items: Vec<(u64, Value)> = self
+            .policies
+            .read()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, s)| s.upload > 0 || s.download > 0 || s.connections > 0)
+                    .map(|(name, s)| {
+                        let total = s.upload.saturating_add(s.download);
+                        let hourly = s.ordered_hourly(now_hour_epoch);
+                        (
+                            total,
+                            json!({
+                                "name": name,
+                                "upload": s.upload,
+                                "download": s.download,
+                                "total": total,
+                                "peakUp": s.peak_up_bps,
+                                "peakDown": s.peak_down_bps,
+                                "connections": s.connections,
+                                "hourly": hourly,
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        let policies_json: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+        json!({
+            "startedAtMs": self.started_at_ms.load(Ordering::Relaxed),
+            "nowMs": unix_now_ms(),
+            "uploadTotal": self.upload_total.load(Ordering::Relaxed),
+            "downloadTotal": self.download_total.load(Ordering::Relaxed),
+            "policies": policies_json,
+        })
     }
 
     pub fn snapshot(&self) -> Value {

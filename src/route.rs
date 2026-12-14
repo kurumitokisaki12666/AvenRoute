@@ -433,11 +433,12 @@ impl Router {
                 "rejected by routing rules",
             ));
         }
+        let leaf_name = self.outbounds.resolve_leaf_name(&outbound_name);
         let stream = self
             .outbounds
             .connect_routed(&outbound_name, &effective_target, resolved.as_deref())
             .await?;
-        Ok((stream, outbound_name))
+        Ok((stream, leaf_name))
     }
 }
 

@@ -697,7 +697,7 @@ async fn run_data_plane(
     use tokio::sync::Semaphore;
     use tokio::time::{Instant, sleep, timeout};
 
-    let udp_slots = Arc::new(Semaphore::new(64));
+    let udp_slots = Arc::new(Semaphore::new(512));
     let direct_flows = udp_flow::FlowPool::default();
     let mut timer = Box::pin(sleep(Duration::ZERO));
     while let Some(packet) = tokio::select! {
@@ -731,6 +731,7 @@ async fn run_data_plane(
                     };
                     let sniffed = host.as_deref().and_then(|name| Target::new(name, dest.port()).ok());
                     let (outbound, effective, resolved) = router.decide_with_domain(&target, sniffed.as_ref()).await;
+                    let leaf_name = router.outbounds().resolve_leaf_name(&outbound);
                     let Ok(Ok(mut upstream)) = timeout(
                         Duration::from_secs(15),
                         router.outbounds().connect_routed(&outbound, &effective, resolved.as_deref()),
@@ -741,14 +742,14 @@ async fn run_data_plane(
                         if !matches!(timeout(Duration::from_secs(15), upstream.write_all(&prefix)).await, Ok(Ok(()))) {
                             return;
                         }
-                        tracker.add_traffic(prefix.len() as u64, 0);
+                        tracker.add_policy_traffic(&leaf_name, prefix.len() as u64, 0);
                     }
                     let _ = crate::inbound::tracked_relay(
                         &mut client,
                         &mut upstream,
                         &tracker,
                         &effective,
-                        &outbound,
+                        &leaf_name,
                     )
                     .await;
                 }).abort_handle()
@@ -805,13 +806,14 @@ async fn run_data_plane(
                 return;
             };
             let (outbound, effective, resolved) = router.decide_udp(&target).await;
+            let leaf_name = router.outbounds().resolve_leaf_name(&outbound);
             let reply = match router
                 .outbounds()
                 .exchange_udp(&outbound, &effective, payload)
                 .await
             {
                 Ok(Some(reply)) => {
-                    tracker.add_traffic(payload.len() as u64, reply.len() as u64);
+                    tracker.add_policy_traffic(&leaf_name, payload.len() as u64, reply.len() as u64);
                     reply
                 }
                 Ok(None) => {
@@ -824,13 +826,14 @@ async fn run_data_plane(
                     {
                         return;
                     }
-                    tracker.add_traffic(payload.len() as u64, 0);
+                    tracker.add_policy_traffic(&leaf_name, payload.len() as u64, 0);
                     let key = udp_flow::FlowKey {
                         source,
                         destination,
                         peer,
                         generation: Arc::as_ptr(&router) as usize,
                     };
+                    let flow_leaf = leaf_name.clone();
                     direct_flows.send(key, payload, move |reply| {
                         if !shared_router
                             .read()
@@ -838,7 +841,7 @@ async fn run_data_plane(
                         {
                             return false;
                         }
-                        tracker.add_traffic(0, reply.len() as u64);
+                        tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
                         if let Some(raw) = udp_reply(destination, source, reply, mtu) {
                             send(raw);
                         }

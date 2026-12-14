@@ -83,7 +83,7 @@ pub async fn start_tun(
     let fd = unsafe { AsyncFd::register(fd) }?;
     // AnyIP uses this internal address as its next hop; it does not configure the device.
     let tcp = TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), None, mtu);
-    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(256);
+    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(2048);
     // Leave room to detect and discard oversize packets without parsing a truncated frame.
     let mut buffer = vec![0; mtu + 1];
     {

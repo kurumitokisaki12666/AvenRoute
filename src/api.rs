@@ -366,6 +366,14 @@ async fn handle_client(
                 state.tracker.clear_active();
                 write_empty(&mut stream, 204).await
             }
+            ("GET", "/stats/policies") => {
+                let snap = state.tracker.snapshot_policies();
+                write_json(&mut stream, 200, &snap).await
+            }
+            ("DELETE", "/stats/policies") => {
+                state.tracker.reset_policies();
+                write_empty(&mut stream, 204).await
+            }
             _ if path.starts_with("/proxies/") => {
                 let router = state.current_router();
                 let rest = &path["/proxies/".len()..];

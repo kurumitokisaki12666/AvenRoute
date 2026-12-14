@@ -292,6 +292,16 @@ pub struct ProxyGroupConfig {
     pub proxies: Vec<String>,
     #[serde(default, rename = "use", deserialize_with = "deserialize_null_default")]
     pub use_providers: Vec<String>,
+    #[serde(default, rename = "include-all")]
+    pub include_all: bool,
+    #[serde(default, rename = "include-all-proxies")]
+    pub include_all_proxies: bool,
+    #[serde(default, rename = "include-all-providers")]
+    pub include_all_providers: bool,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default, rename = "exclude-filter")]
+    pub exclude_filter: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_u64_opt")]
@@ -883,15 +893,52 @@ impl AppConfig {
         };
 
         // Preserve provider membership by name even when a definition loses a collision.
+        let ordered_provider_keys: Vec<String> = {
+            let mut keys: Vec<String> = proxy_sets.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let inline_proxy_names: Vec<String> = self.proxies.iter().map(|n| n.name.clone()).collect();
         for group in &mut self.proxy_groups {
             let mut seen: HashSet<_> = group.proxies.iter().cloned().collect();
+            let filter_pat = group.filter.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let exclude_pat = group.exclude_filter.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let accepts = |name: &str| -> bool {
+                if let Some(pat) = filter_pat && !matches_group_filter(name, pat) {
+                    return false;
+                }
+                if let Some(pat) = exclude_pat && matches_group_filter(name, pat) {
+                    return false;
+                }
+                true
+            };
             group.use_providers.retain(|key| {
                 let Some(nodes) = proxy_sets.get(key) else { return true };
                 for node in nodes {
-                    if seen.insert(node.name.clone()) { group.proxies.push(node.name.clone()); }
+                    if accepts(&node.name) && seen.insert(node.name.clone()) {
+                        group.proxies.push(node.name.clone());
+                    }
                 }
                 false
             });
+            if group.include_all || group.include_all_proxies {
+                for name in &inline_proxy_names {
+                    if accepts(name) && seen.insert(name.clone()) {
+                        group.proxies.push(name.clone());
+                    }
+                }
+            }
+            if group.include_all || group.include_all_providers {
+                for key in &ordered_provider_keys {
+                    if let Some(nodes) = proxy_sets.get(key) {
+                        for node in nodes {
+                            if accepts(&node.name) && seen.insert(node.name.clone()) {
+                                group.proxies.push(node.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut proxies = Vec::new();
         for (i, node) in self.proxies.drain(..).enumerate() {
@@ -942,6 +989,88 @@ impl AppConfig {
         }
         Ok(warnings)
     }
+}
+
+fn matches_group_filter(name: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    #[cfg(feature = "full")]
+    {
+        if let Ok(re) = regex::Regex::new(trimmed) {
+            return re.is_match(name);
+        }
+        // Mihomo / Clash rule templates commonly use PCRE lookaheads such as:
+        //   ^(?=.*((?i)🇭🇰|香港|HK)).*$
+        //   ^(?!.*(到期|官网)).*$
+        // Rust's `regex` crate does not support lookarounds; decompose top-level
+        // positive `(?=...)` and negative `(?!...)` clauses and evaluate them.
+        if trimmed.contains("(?=") || trimmed.contains("(?!") {
+            let mut pos_clauses = Vec::new();
+            let mut neg_clauses = Vec::new();
+            let bytes = trimmed.as_bytes();
+            let mut i = 0;
+            while i + 3 <= bytes.len() {
+                if bytes[i] == b'(' && bytes[i + 1] == b'?' && (bytes[i + 2] == b'=' || bytes[i + 2] == b'!') {
+                    let is_pos = bytes[i + 2] == b'=';
+                    let start = i + 3;
+                    let mut depth = 1usize;
+                    let mut j = start;
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            j += 1;
+                        }
+                    }
+                    if depth == 0 {
+                        let inner = trimmed[start..j].trim();
+                        let cleaned = inner.strip_prefix(".*").unwrap_or(inner);
+                        if !cleaned.is_empty() {
+                            if is_pos {
+                                pos_clauses.push(cleaned.to_owned());
+                            } else {
+                                neg_clauses.push(cleaned.to_owned());
+                            }
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if !pos_clauses.is_empty() || !neg_clauses.is_empty() {
+                let eval_clause = |clause: &str| -> bool {
+                    if let Ok(re) = regex::Regex::new(clause) {
+                        return re.is_match(name);
+                    }
+                    let lower = name.to_lowercase();
+                    clause
+                        .split('|')
+                        .map(|s| s.trim().trim_matches(|c| c == '(' || c == ')').replace("(?i)", ""))
+                        .filter(|s| !s.is_empty())
+                        .any(|kw| lower.contains(&kw.to_lowercase()))
+                };
+                let pos_ok = pos_clauses.iter().all(|c| eval_clause(c));
+                let neg_ok = neg_clauses.iter().all(|c| !eval_clause(c));
+                return pos_ok && neg_ok;
+            }
+        }
+    }
+    let lower = name.to_lowercase();
+    trimmed
+        .split('|')
+        .map(|s| s.trim().replace("(?i)", ""))
+        .filter(|s| !s.is_empty())
+        .any(|kw| lower.contains(&kw.to_lowercase()))
 }
 
 fn resolve_bind_ip(allow_lan: bool, bind_address: Option<&str>) -> io::Result<IpAddr> {
@@ -1040,6 +1169,11 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         group_type: if kind == "urltest" { "url-test" } else { "select" }.to_owned(),
                         proxies: members,
                         use_providers: Vec::new(),
+                        include_all: false,
+                        include_all_proxies: false,
+                        include_all_providers: false,
+                        filter: None,
+                        exclude_filter: None,
                         url: ob.get("url").and_then(|v| v.as_str()).map(str::to_owned),
                         interval: Some(300),
                         tolerance: None,

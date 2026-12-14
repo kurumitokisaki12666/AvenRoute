@@ -7,9 +7,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
-const MAX_FLOWS: usize = 256;
-const QUEUE_SIZE: usize = 16;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FLOWS: usize = 1024;
+const QUEUE_SIZE: usize = 128;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct FlowKey {
@@ -79,6 +79,7 @@ async fn run_flow(
             }
             result = socket.recv(&mut buffer) => {
                 let Ok(n) = result else { break };
+                idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 if !reply(&buffer[..n]) { break; }
             }
         }

@@ -159,7 +159,7 @@ impl TcpLayer {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     pub(super) fn poll_delay(&mut self) -> Option<std::time::Duration> {
         self.iface
             .poll_delay(Instant::now(), &self.sockets)

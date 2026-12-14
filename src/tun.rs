@@ -11,36 +11,36 @@ pub(crate) fn recover_windows(force: bool) -> io::Result<usize> {
     journal.recover(&driver)
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::start_tun;
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 mod packet;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 mod sniff;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 mod tcp;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 mod udp_flow;
 
 use crate::config::TunConfig;
 use crate::route::Router;
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 use crate::outbound::OutboundManager;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 use crate::route::Target;
 
 #[cfg(any(windows, test))]
 const TUN_IPV6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0xa7e0, 0x726f, 0, 0, 0, 0, 1);
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn hijack_dns(rules: &[String], tcp: bool, dest: SocketAddr) -> bool {
     rules.iter().any(|rule| {
         let address = match rule.trim().split_once("://") {
@@ -56,14 +56,14 @@ fn hijack_dns(rules: &[String], tcp: bool, dest: SocketAddr) -> bool {
     })
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 struct UdpDatagram {
     source: SocketAddr,
     destination: SocketAddr,
     payload: std::ops::Range<usize>,
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn parse_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     use smoltcp::wire::{IpProtocol, UdpPacket};
     if packet.first()? >> 4 == 4 {
@@ -88,7 +88,7 @@ fn parse_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     })
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn build_udp_packet(
     source: SocketAddr,
     destination: SocketAddr,
@@ -124,7 +124,7 @@ fn build_udp_packet(
     }
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn parse_ipv4_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 
@@ -149,7 +149,7 @@ fn parse_ipv4_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     })
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn build_ipv4_udp_packet(
     source: SocketAddrV4,
     destination: SocketAddrV4,
@@ -175,7 +175,7 @@ fn build_ipv4_udp_packet(
     Some(pkt)
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn ipv4_checksum(header: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in header.as_chunks::<2>().0 {
@@ -679,7 +679,7 @@ fn configure_wintun<const N: usize>(operation: &str, args: [&str; N]) -> io::Res
 }
 
 /// Shared Wintun/Linux forwarding. Only device I/O and link setup differ.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 async fn run_data_plane(
     cfg: TunConfig,
     router: Arc<RwLock<Arc<Router>>>,
@@ -856,7 +856,7 @@ async fn run_data_plane(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn linux_ipv4_ingress(raw: &[u8], mtu: usize) -> bool {
     use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
     if raw.len() > mtu || raw.first().is_none_or(|byte| byte >> 4 != 4) {
@@ -891,7 +891,7 @@ fn linux_ipv4_ingress(raw: &[u8], mtu: usize) -> bool {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 fn udp_reply(
     source: SocketAddr,
     destination: SocketAddr,
@@ -925,7 +925,7 @@ fn send_packet(session: &Arc<wintun::Session>, raw: &[u8]) {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub async fn start_tun(
     _cfg: TunConfig,
     _router: Arc<RwLock<Arc<Router>>>,
@@ -937,7 +937,7 @@ pub async fn start_tun(
     ))
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager, resolved: Option<&[SocketAddr]>) -> io::Result<SocketAddr> {
     outbounds.resolve_direct_udp(target, resolved).await
 }
@@ -946,7 +946,7 @@ async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager, resolved:
 mod tests {
     use super::*;
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn shared_udp_reply_respects_interface_mtu_for_both_ip_versions() {
         for (src, dst, header) in [

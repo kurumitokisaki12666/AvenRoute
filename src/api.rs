@@ -581,8 +581,29 @@ async fn reload_router_from_path(
         work,
     )
     .await?;
-    // Keep the running policy when a refresh loses a whole provider class.
-    providers.require_available(&cfg, true)?;
+    // If any remote HTTP rule-provider failed direct download (e.g. GitHub blocked in China),
+    // automatically retry through the running local proxy port!
+    if state.mixed_port > 0
+        && !cfg.rule_providers.is_empty()
+        && cfg.rule_providers.keys().any(|k| providers.rule_sets.get(k).is_none_or(Vec::is_empty))
+    {
+        let proxy_url = format!("http://127.0.0.1:{}", state.mixed_port);
+        if let Ok(retried) = crate::provider::load_rule_providers_via_proxy(
+            &cfg.rule_providers,
+            base_dir,
+            cfg.strict_routing,
+            &proxy_url,
+        )
+        .await
+        {
+            for (k, v) in retried.rule_sets {
+                if !v.is_empty() {
+                    providers.rule_sets.insert(k, v);
+                }
+            }
+        }
+    }
+    providers.require_available(&cfg, false)?;
     let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
     cfg.warnings.extend(policy_warnings);
     // Reload replaces the routing policy, not the live adapter or OS routes.

@@ -137,12 +137,21 @@ impl Router {
                 RawRule::Structured{kind,value,target,..} => format!("{kind},{value},{target}"),
             };
             let kind = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
-            // A second, healthy source must not mask a failed policy dependency.
+            // A second, healthy source must not mask a failed policy dependency in strict mode,
+            // but in tolerant mode allow importing templates whose remote rule-providers are
+            // temporarily unreachable (e.g. GitHub blocked before VPN starts).
             if kind == "RULE-SET" && let Some(name) = line.split(',').nth(1).map(str::trim)
                 && rule_sets.get(name).is_some_and(Vec::is_empty)
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidData,
-                    format!("rule #{}: rule-provider `{name}` has no usable entries", index + 1)));
+                if strict_routing {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        format!("rule #{}: rule-provider `{name}` has no usable entries", index + 1)));
+                }
+                warnings.push(format!(
+                    "rule #{}: rule-provider `{name}` has no usable entries (skipped until refreshed)",
+                    index + 1
+                ));
+                continue;
             }
             summaries.clear();
             if matches!(kind.as_str(),"GEOSITE"|"AND"|"OR"|"NOT"|"NETWORK") {

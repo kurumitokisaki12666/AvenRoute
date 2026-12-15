@@ -303,6 +303,8 @@ pub struct ProxyGroupConfig {
     #[serde(default, rename = "exclude-filter")]
     pub exclude_filter: Option<String>,
     #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
     pub url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_u64_opt")]
     pub interval: Option<u64>,
@@ -1185,6 +1187,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         include_all_providers: false,
                         filter: None,
                         exclude_filter: None,
+                        icon: None,
                         url: ob.get("url").and_then(|v| v.as_str()).map(str::to_owned),
                         interval: Some(300),
                         tolerance: None,

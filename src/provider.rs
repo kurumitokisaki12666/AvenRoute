@@ -11,8 +11,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::config::{ProxyConfig, ProxyProviderConfig, RawRule, RuleProviderConfig, strict_policy_error};
 use crate::route::allows_no_resolve;
 
-const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PROVIDER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
@@ -153,14 +153,19 @@ impl LoadedProviders {
     // the same node. A working rule list cannot replace missing proxy nodes.
     pub(crate) fn require_available(&self, cfg: &crate::config::AppConfig, check_only: bool) -> io::Result<()> {
         let mut missing = Vec::new();
-        if !cfg.proxy_providers.is_empty() && self.proxy_sets.values().all(Vec::is_empty) {
+        let all_proxies_remote_http = !cfg.proxy_providers.is_empty()
+            && cfg.proxy_providers.values().all(|p| p.provider_type.eq_ignore_ascii_case("http"));
+        if !cfg.proxy_providers.is_empty()
+            && self.proxy_sets.values().all(Vec::is_empty)
+            && (cfg.strict_routing || (!check_only && !all_proxies_remote_http))
+        {
             missing.push("proxy-providers");
         }
         let all_rules_remote_http = !cfg.rule_providers.is_empty()
             && cfg.rule_providers.values().all(|p| p.provider_type.eq_ignore_ascii_case("http"));
         if !cfg.rule_providers.is_empty()
             && self.rule_sets.values().all(Vec::is_empty)
-            && (check_only || cfg.strict_routing || !all_rules_remote_http)
+            && (cfg.strict_routing || !all_rules_remote_http)
         {
             missing.push("rule-providers");
         }
@@ -271,9 +276,14 @@ pub(crate) async fn load_all_with_work(
     for (name, cfg) in proxy_providers {
         jobs.push(async move {
             let filter = cfg.filter.clone();
+            let prefer_fresh_cache = !work.check_only
+                && !work.offline
+                && work.proxy_url.is_none()
+                && cfg.path.is_some();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
                 (cfg.path.as_deref(), base_dir), work, FetchPolicy {
-                    fallback_on_parse_error: true, max_age: None,
+                    fallback_on_parse_error: true,
+                    max_age: prefer_fresh_cache.then(|| Duration::from_secs(cfg.interval.unwrap_or(86400))),
                 }, move |bytes| {
                     let (nodes, skipped) = parse_proxy_provider(text(bytes)?, filter.as_deref(), strict)?;
                     if nodes.is_empty() {
@@ -296,11 +306,11 @@ pub(crate) async fn load_all_with_work(
             } else {
                 None
             };
+            let effective_path = cfg.path.as_deref().or(auto_cache.as_deref());
             let prefer_fresh_cache = !work.check_only
                 && !work.offline
                 && work.proxy_url.is_none()
-                && auto_cache.is_some();
-            let effective_path = cfg.path.as_deref().or(auto_cache.as_deref());
+                && effective_path.is_some();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
                 (effective_path, base_dir), work, FetchPolicy {
                     fallback_on_parse_error: !strict || format.as_deref() == Some("mrs"),

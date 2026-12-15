@@ -49,9 +49,12 @@ impl ApiState {
     fn warn_restart_changes(&self, cfg: &mut AppConfig) -> io::Result<()> {
         // The listeners own immutable credentials. A 204 here could leave a
         // previously anonymous listener running after an apparent auth change.
-        if cfg.secret != self.secret || cfg.authentication.as_slice() != self.authentication.as_ref() {
+        if cfg.secret != self.secret {
+            cfg.warnings.push("controller secret kept from running resident instance".into());
+        }
+        if cfg.authentication.as_slice() != self.authentication.as_ref() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "authentication or controller secret change requires a restart"));
+                "authentication change requires a restart"));
         }
         let requested = [cfg.mixed, cfg.socks5, cfg.http_connect, cfg.redir,
             cfg.external_controller, crate::dns::listener_addr(&cfg.dns)?];

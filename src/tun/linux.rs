@@ -95,8 +95,9 @@ pub async fn run_prepared_tun(
     // SAFETY: `fd` is an owned File whose descriptor remains valid until deregistration;
     // read/write paths only borrow the file by shared reference.
     let fd = unsafe { AsyncFd::register(fd) }?;
-    // AnyIP uses this internal address as its next hop; it does not configure the device.
-    let tcp = TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), None, mtu);
+    // AnyIP uses this internal address as its next hop; kept in 198.19.254.0/30
+    // completely outside the 198.18.0.0/16 Fake-IP pool and RFC1918 LAN blocks.
+    let tcp = TcpLayer::new(Ipv4Addr::new(198, 19, 254, 1), None, mtu);
     let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(2048);
     // Leave room to detect and discard oversize packets without parsing a truncated frame.
     let mut buffer = vec![0; mtu + 1];

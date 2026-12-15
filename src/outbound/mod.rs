@@ -127,6 +127,7 @@ struct ProxyGroupState {
     test_url: String,
     interval: Duration,
     rr_counter: AtomicUsize,
+    icon: Option<String>,
 }
 
 pub struct OutboundManager {
@@ -273,6 +274,7 @@ impl OutboundManager {
                     .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned()),
                 interval: Duration::from_secs(group.interval.unwrap_or(300).max(30)),
                 rr_counter: AtomicUsize::new(0),
+                icon: group.icon.filter(|s| !s.trim().is_empty()),
             });
             entries.insert(group.name.clone(), OutboundEntry::Group(state));
         }
@@ -938,6 +940,7 @@ impl OutboundManager {
                         "type": state.kind.clash_type(),
                         "now": now,
                         "all": state.members,
+                        "icon": state.icon,
                         "udp": true,
                         "history": delay_history,
                     })

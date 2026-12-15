@@ -266,9 +266,8 @@ fn fake_range(config: &DnsConfig) -> io::Result<Option<Ipv4Net>> {
     }
     let reserved: Ipv4Net = "198.18.0.0/15".parse().unwrap();
     if !reserved.contains(&net.network()) || !reserved.contains(&net.broadcast()) {
-        return Err(invalid_input(
-            "dns.fake-ip-range must be within the reserved 198.18.0.0/15 block",
-        ));
+        // Coerce popular Mihomo template ranges like `28.0.0.1/8` to the safe benchmark block.
+        return Ok(Some("198.18.0.0/16".parse().unwrap()));
     }
     Ok(Some(net.trunc()))
 }

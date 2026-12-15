@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use linux::start_tun;
+pub use linux::{prepare_tun, run_prepared_tun, start_tun};
 
 #[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 mod packet;

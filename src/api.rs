@@ -413,19 +413,32 @@ async fn handle_client(
                     tun_cfg.device = Some(format!("fd-sock:{sock}"));
                     tun_cfg.mtu = Some(mtu);
                     tun_cfg.auto_route = false;
-                    tun_cfg.dns_hijack = vec!["any:53".to_owned()];
+                    tun_cfg.dns_hijack = vec!["any:53".to_owned(), "tcp://any:53".to_owned()];
                     tun_cfg.sniff_tcp = true;
                     if let Ok(mut slot) = state.tun_task.lock()
                         && let Some(old) = slot.take()
                     {
                         old.abort();
                     }
+                    // Synchronously verify SCM_RIGHTS TUN fd handoff BEFORE returning HTTP 200!
+                    let prepared = match crate::tun::prepare_tun(&tun_cfg).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            state.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                            return write_json(
+                                &mut stream,
+                                500,
+                                &json!({ "message": format!("TUN attach failed: {err}") }),
+                            )
+                            .await;
+                        }
+                    };
                     let router = Arc::clone(&state.router);
                     let tracker = Arc::clone(&state.tracker);
                     let state_bg = Arc::clone(&state);
                     state.tun_active.store(true, std::sync::atomic::Ordering::Relaxed);
                     let handle = tokio::spawn(async move {
-                        if let Err(err) = crate::tun::start_tun(tun_cfg, router, tracker).await {
+                        if let Err(err) = crate::tun::run_prepared_tun(prepared, tun_cfg, router, tracker).await {
                             eprintln!("[tun] dynamic attach ended: {err}");
                         }
                         state_bg.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);

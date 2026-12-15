@@ -23,11 +23,15 @@ use super::tcp::TcpLayer;
 use crate::config::TunConfig;
 use crate::route::Router;
 
-pub async fn start_tun(
-    cfg: TunConfig,
-    router: Arc<RwLock<Arc<Router>>>,
-    tracker: Arc<crate::inbound::ConnectionTracker>,
-) -> io::Result<()> {
+pub struct PreparedTun {
+    fd: File,
+    mtu: usize,
+    label: String,
+}
+
+/// Synchronously open or receive the TUN file descriptor (via `SCM_RIGHTS` on Android)
+/// so callers (including `POST /tun/attach`) can verify handoff success BEFORE returning.
+pub async fn prepare_tun(cfg: &TunConfig) -> io::Result<PreparedTun> {
     let env_sock = std::env::var("AVENROUTE_TUN_FD_SOCK")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -40,7 +44,8 @@ pub async fn start_tun(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let (fd, mtu, label) = if let Some(sock_spec) = env_sock.or(device_sock) {
+    // Prefer explicit `tun.device = fd-sock:<unique_sock>` over stale env var.
+    let (fd, mtu, label) = if let Some(sock_spec) = device_sock.or(env_sock) {
         let mtu = usize::from(cfg.mtu.unwrap_or(1500)).clamp(576, 65_535);
         let file = tokio::task::spawn_blocking(move || receive_tun_fd_from_unix_socket(&sock_spec))
             .await
@@ -77,7 +82,16 @@ pub async fn start_tun(
             ));
         }
     };
+    Ok(PreparedTun { fd, mtu, label })
+}
 
+pub async fn run_prepared_tun(
+    prepared: PreparedTun,
+    cfg: TunConfig,
+    router: Arc<RwLock<Arc<Router>>>,
+    tracker: Arc<crate::inbound::ConnectionTracker>,
+) -> io::Result<()> {
+    let PreparedTun { fd, mtu, label } = prepared;
     // SAFETY: `fd` is an owned File whose descriptor remains valid until deregistration;
     // read/write paths only borrow the file by shared reference.
     let fd = unsafe { AsyncFd::register(fd) }?;
@@ -113,6 +127,15 @@ pub async fn start_tun(
             Ok(())
         } => result,
     }
+}
+
+pub async fn start_tun(
+    cfg: TunConfig,
+    router: Arc<RwLock<Arc<Router>>>,
+    tracker: Arc<crate::inbound::ConnectionTracker>,
+) -> io::Result<()> {
+    let prepared = prepare_tun(&cfg).await?;
+    run_prepared_tun(prepared, cfg, router, tracker).await
 }
 
 /// Connect to a Unix domain socket (filesystem path or `@abstract` name) and receive a TUN

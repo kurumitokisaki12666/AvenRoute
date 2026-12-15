@@ -13,8 +13,8 @@ use tokio::task::AbortHandle;
 use super::packet::IpPacket;
 use crate::ip_device::IpDevice;
 
-const SOCKET_BUFFER: usize = 16 * 1024;
-const MAX_FLOWS: usize = 256;
+const SOCKET_BUFFER: usize = 64 * 1024;
+const MAX_FLOWS: usize = 512;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -170,18 +170,30 @@ impl TcpLayer {
 impl Flow {
     fn transfer(&mut self, cx: &mut Context<'_>, socket: &mut Socket<'_>, send_buf: &mut [u8]) {
         while socket.can_recv() {
-            let Ok(bytes) = socket.peek(socket.recv_queue()) else {
+            let mut wrote_any = false;
+            let mut aborted = false;
+            let _ = socket.recv(|bytes| {
+                if bytes.is_empty() {
+                    return (0, ());
+                }
+                match Pin::new(&mut self.bridge).poll_write(cx, bytes) {
+                    Poll::Ready(Ok(n)) if n != 0 => {
+                        wrote_any = true;
+                        (n, ())
+                    }
+                    Poll::Pending => (0, ()),
+                    _ => {
+                        aborted = true;
+                        (0, ())
+                    }
+                }
+            });
+            if aborted {
+                socket.abort();
                 return;
-            };
-            match Pin::new(&mut self.bridge).poll_write(cx, bytes) {
-                Poll::Ready(Ok(n)) if n != 0 => {
-                    let _ = socket.recv(|_| (n, ()));
-                }
-                Poll::Pending => break,
-                _ => {
-                    socket.abort();
-                    return;
-                }
+            }
+            if !wrote_any {
+                break;
             }
         }
         let peer_finished = !socket.may_recv() && socket.recv_queue() == 0;

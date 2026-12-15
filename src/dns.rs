@@ -436,6 +436,14 @@ impl DnsResolver {
         Ok(next)
     }
 
+    pub(crate) fn active_enhanced_mode(&self) -> Option<String> {
+        self.fake_range.map(|_| "fake-ip".to_owned())
+    }
+
+    pub(crate) fn active_fake_ip_range_string(&self) -> Option<String> {
+        self.fake_range.map(|net| net.to_string())
+    }
+
     pub(crate) fn validate_reload(&self, config: &DnsConfig) -> io::Result<()> {
         validate_config(config)?;
         // A resolver without a socket listener can still answer TUN DNS queries.

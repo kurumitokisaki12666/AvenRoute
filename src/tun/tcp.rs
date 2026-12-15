@@ -13,7 +13,7 @@ use tokio::task::AbortHandle;
 use super::packet::IpPacket;
 use crate::ip_device::IpDevice;
 
-const SOCKET_BUFFER: usize = 64 * 1024;
+const SOCKET_BUFFER: usize = 256 * 1024;
 const MAX_FLOWS: usize = 512;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -101,6 +101,10 @@ impl TcpLayer {
                 SocketBuffer::new(vec![0; SOCKET_BUFFER]),
                 SocketBuffer::new(vec![0; SOCKET_BUFFER]),
             );
+            // Eliminate smoltcp's 10ms Delayed-ACK & Nagle stalls on local TUN
+            // so image/video downloads reach full multi-MB/s proxy throughput.
+            socket.set_nagle_enabled(false);
+            socket.set_ack_delay(None);
             socket.set_timeout(Some(Duration::from_secs(180)));
             if socket.listen(key.destination).is_err() {
                 return;
@@ -135,7 +139,7 @@ impl TcpLayer {
     ) {
         self.iface
             .poll(Instant::now(), &mut self.device, &mut self.sockets);
-        let mut send_buf = [0; 8192];
+        let mut send_buf = [0; 32768];
         self.flows.retain(|key, flow| {
             let socket = self.sockets.get_mut::<Socket>(flow.socket);
             if matches!(socket.state(), State::Established | State::CloseWait)
@@ -152,8 +156,15 @@ impl TcpLayer {
             }
             true
         });
-        self.iface
-            .poll(Instant::now(), &mut self.device, &mut self.sockets);
+        for _ in 0..16 {
+            if matches!(
+                self.iface
+                    .poll(Instant::now(), &mut self.device, &mut self.sockets),
+                smoltcp::iface::PollResult::None
+            ) {
+                break;
+            }
+        }
         for packet in self.device.tx_queue.drain(..) {
             transmit(packet);
         }

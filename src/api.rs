@@ -571,7 +571,18 @@ async fn reload_router_from_path(
     if current.strict_routing() && !cfg.strict_routing {
         cfg.warnings.push("strict-routing downgraded true -> false".into());
     }
-    current.outbounds().dns().validate_reload(&cfg.dns)?;
+    if let Err(err) = current.outbounds().dns().validate_reload(&cfg.dns) {
+        if compatible_only {
+            return Err(err);
+        }
+        // In hot-reload mode (e.g. Android resident core switching between
+        // subscriptions with 198.18.0.1/15 vs 198.18.0.1/16), keep the active
+        // Fake-IP mode/range instead of rejecting the subscription.
+        cfg.dns.enhanced_mode = current.outbounds().dns().active_enhanced_mode();
+        cfg.dns.fake_ip_range = current.outbounds().dns().active_fake_ip_range_string();
+        cfg.warnings.push(format!("dns hot-reload kept active Fake-IP range ({err})"));
+        current.outbounds().dns().validate_reload(&cfg.dns)?;
+    }
     let base_dir = path.parent();
     let mut providers = crate::provider::load_all_with_work(
         &cfg.proxy_providers,

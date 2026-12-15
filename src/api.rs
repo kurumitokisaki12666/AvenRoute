@@ -42,6 +42,7 @@ pub struct ApiState {
     pub active_tun: Option<crate::config::TunConfig>,
     pub tun_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     pub tun_active: std::sync::atomic::AtomicBool,
+    pub rewrite: Arc<crate::rewrite::RewriteEngine>,
 }
 
 impl ApiState {
@@ -376,6 +377,21 @@ async fn handle_client(
             ("DELETE", "/stats/policies") => {
                 state.tracker.reset_policies();
                 write_empty(&mut stream, 204).await
+            }
+            ("GET", "/rewrite") => {
+                let snap = state.rewrite.snapshot();
+                write_json(&mut stream, 200, &snap).await
+            }
+            ("PUT", "/rewrite") => {
+                match serde_json::from_slice::<crate::rewrite::RewriteConfig>(body) {
+                    Ok(cfg) => {
+                        state.rewrite.update(cfg);
+                        write_empty(&mut stream, 204).await
+                    }
+                    Err(err) => {
+                        write_json(&mut stream, 400, &json!({ "message": format!("invalid rewrite config: {err}") })).await
+                    }
+                }
             }
             ("POST", "/tun/attach") => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -879,6 +895,7 @@ mod tests {
             active_tun: None,
             tun_task: std::sync::Mutex::new(None),
             tun_active: std::sync::atomic::AtomicBool::new(false),
+            rewrite: Arc::new(crate::rewrite::RewriteEngine::new()),
         })
     }
 

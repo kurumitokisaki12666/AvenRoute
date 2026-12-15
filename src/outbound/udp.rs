@@ -34,10 +34,15 @@ const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
 /// Returns true if this proxy protocol supports persistent bidirectional UDP
 /// sessions (essential for real-time mobile/PC games, STUN, and voice chat).
 pub fn supports_persistent_udp(cfg: &ProxyConfig) -> bool {
-    matches!(
-        cfg.proxy_type.trim().to_ascii_lowercase().as_str(),
-        "ss" | "shadowsocks" | "hysteria2" | "hy2"
-    )
+    let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
+    if matches!(ptype.as_str(), "ss" | "shadowsocks" | "hysteria2" | "hy2" | "trojan") {
+        return true;
+    }
+    if ptype == "vless" {
+        let flow = cfg.flow.as_deref().unwrap_or("").trim();
+        return flow.is_empty();
+    }
+    false
 }
 
 /// Runs a persistent bidirectional UDP session for a single (src, dst) flow
@@ -159,11 +164,178 @@ pub async fn run_udp_session(
             }
             Ok(())
         }
+        "trojan" => {
+            let password = cfg.password.as_deref().unwrap_or_default();
+            let transport = Transport::from_proxy(cfg)?;
+            let alpn = transport.alpn(&cfg.alpn)?;
+            let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
+            let sni = cfg.sni.as_deref().unwrap_or(&cfg.server);
+            let base = wrap_tls(Box::new(tcp), sni, cfg.skip_cert_verify, &alpn).await?;
+            let stream = transport.wrap(base, sni).await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+
+            let digest = Sha224::digest(password.as_bytes());
+            let mut hex = String::with_capacity(56);
+            for b in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            let mut hdr = Vec::with_capacity(96);
+            hdr.extend_from_slice(hex.as_bytes());
+            hdr.extend_from_slice(b"\r\n");
+            hdr.push(0x03); // CMD = UDP ASSOCIATE
+            encode_socks_addr(&mut hdr, &target)?;
+            hdr.extend_from_slice(b"\r\n");
+            writer.write_all(&hdr).await?;
+
+            let idle = tokio::time::sleep(UDP_SESSION_IDLE);
+            tokio::pin!(idle);
+            loop {
+                tokio::select! {
+                    _ = &mut idle => break,
+                    pkt = rx.recv() => {
+                        let Some(payload) = pkt else { break };
+                        let mut frame = Vec::with_capacity(32 + payload.len());
+                        encode_socks_addr(&mut frame, &target)?;
+                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(b"\r\n");
+                        frame.extend_from_slice(&payload);
+                        if !matches!(timeout(Duration::from_secs(4), writer.write_all(&frame)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                        let _ = writer.flush().await;
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                    }
+                    res = read_trojan_udp_frame(&mut reader) => {
+                        let Ok(reply) = res else { break };
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                        if !on_reply(&reply) { break; }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "vless" => {
+            let uuid_str = cfg.uuid.as_deref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "VLESS UDP missing uuid")
+            })?;
+            let uuid = Uuid::parse_str(uuid_str.trim())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VLESS uuid: {e}")))?;
+            let transport = Transport::from_proxy(cfg)?;
+            let alpn = transport.alpn(&cfg.alpn)?;
+            let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
+            let mut base: BoxStream = Box::new(tcp);
+            let sni = cfg.sni.as_deref().unwrap_or(&cfg.server);
+            if let Some(ropts) = &cfg.reality_opts
+                && let Some(pbk) = ropts.public_key.as_deref()
+            {
+                base = connect_reality(base, sni, pbk, ropts.short_id.as_deref(), &alpn, cfg.client_fingerprint.as_deref()).await?;
+            } else if cfg.tls.unwrap_or(false) {
+                base = wrap_tls(base, sni, cfg.skip_cert_verify, &alpn).await?;
+            }
+            let stream = transport.wrap(base, sni).await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+
+            let mut hdr = Vec::with_capacity(64);
+            hdr.push(0x00);
+            hdr.extend_from_slice(uuid.as_bytes());
+            hdr.push(0x00);
+            hdr.push(0x02); // CMD = UDP
+            hdr.extend_from_slice(&target.port().to_be_bytes());
+            match target.ip() {
+                Some(IpAddr::V4(v4)) => {
+                    hdr.push(0x01);
+                    hdr.extend_from_slice(&v4.octets());
+                }
+                Some(IpAddr::V6(v6)) => {
+                    hdr.push(0x03);
+                    hdr.extend_from_slice(&v6.octets());
+                }
+                None => {
+                    let d = target.host_str();
+                    hdr.push(0x02);
+                    hdr.push(d.len() as u8);
+                    hdr.extend_from_slice(d.as_bytes());
+                }
+            }
+            writer.write_all(&hdr).await?;
+
+            let mut resp_hdr_read = false;
+            let idle = tokio::time::sleep(UDP_SESSION_IDLE);
+            tokio::pin!(idle);
+            loop {
+                tokio::select! {
+                    _ = &mut idle => break,
+                    pkt = rx.recv() => {
+                        let Some(payload) = pkt else { break };
+                        let mut frame = Vec::with_capacity(2 + payload.len());
+                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(&payload);
+                        if !matches!(timeout(Duration::from_secs(4), writer.write_all(&frame)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                        let _ = writer.flush().await;
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                    }
+                    res = async {
+                        if !resp_hdr_read {
+                            let mut h = [0u8; 2];
+                            reader.read_exact(&mut h).await?;
+                            if h[1] > 0 {
+                                let mut addons = vec![0u8; usize::from(h[1])];
+                                reader.read_exact(&mut addons).await?;
+                            }
+                            resp_hdr_read = true;
+                        }
+                        let len = usize::from(reader.read_u16().await?);
+                        let mut out = vec![0u8; len];
+                        reader.read_exact(&mut out).await?;
+                        io::Result::Ok(out)
+                    } => {
+                        let Ok(reply) = res else { break };
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                        if !on_reply(&reply) { break; }
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "persistent UDP session not supported for this proxy type",
         )),
     }
+}
+
+async fn read_trojan_udp_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let atyp = stream.read_u8().await?;
+    match atyp {
+        0x01 => {
+            let mut b = [0u8; 6];
+            stream.read_exact(&mut b).await?;
+        }
+        0x03 => {
+            let dlen = usize::from(stream.read_u8().await?);
+            let mut b = vec![0u8; dlen + 2];
+            stream.read_exact(&mut b).await?;
+        }
+        0x04 => {
+            let mut b = [0u8; 18];
+            stream.read_exact(&mut b).await?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Trojan UDP atyp",
+            ));
+        }
+    }
+    let len = usize::from(stream.read_u16().await?);
+    let mut crlf = [0u8; 2];
+    stream.read_exact(&mut crlf).await?;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok(payload)
 }
 
 /// Send a single UDP datagram through an upstream proxy and await its reply (UDP-over-Proxy).

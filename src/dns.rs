@@ -225,11 +225,18 @@ pub(crate) fn listener_addr(config: &DnsConfig) -> io::Result<Option<SocketAddr>
     let Some(value) = config.listen.as_deref().filter(|_| config.enable) else {
         return Ok(None);
     };
-    let addr: SocketAddr = value
+    let mut addr: SocketAddr = value
         .trim()
         .parse()
         .map_err(|_| invalid_input("dns.listen must be an IP and port"))?;
-    if !addr.ip().to_canonical().is_loopback() {
+    if addr.ip().is_unspecified() {
+        // Coerce 0.0.0.0:PORT / [::]:PORT from standard Mihomo templates to loopback
+        // so the unauthenticated DNS listener stays local-only without rejecting imports.
+        addr = match addr {
+            SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port()),
+            SocketAddr::V6(v6) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port()),
+        };
+    } else if !addr.ip().to_canonical().is_loopback() {
         return Err(invalid_input(
             "dns.listen must bind to loopback (the DNS listener is unauthenticated)",
         ));

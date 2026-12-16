@@ -137,11 +137,12 @@ pub async fn dial_quic(
     if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
-    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
-    transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
-    transport.send_window(16 * 1024 * 1024);
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    let unit = if cfg!(target_os = "android") { 256 * 1024 } else { 1024 * 1024 };
+    transport.receive_window(quinn::VarInt::from_u32(16 * unit));
+    transport.stream_receive_window(quinn::VarInt::from_u32(8 * unit));
+    transport.send_window(u64::from(16 * unit));
+    transport.datagram_receive_buffer_size(Some(4 * unit as usize));
+    transport.datagram_send_buffer_size(4 * unit as usize);
     transport.initial_mtu(1200);
     transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     client_cfg.transport_config(Arc::new(transport));
@@ -334,7 +335,7 @@ pub async fn connect_hysteria2(
     }))
 }
 
-async fn read_auth_status(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+pub(super) async fn read_auth_status(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
     const MAX_RESPONSE: u64 = 4096;
     let mut reader = reader.take(MAX_RESPONSE);
     loop {
@@ -391,7 +392,7 @@ async fn read_auth_status(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(
     }
 }
 
-fn build_h3_auth_frame(password: &str) -> Vec<u8> {
+pub(super) fn build_h3_auth_frame(password: &str) -> Vec<u8> {
     // QPACK encoded field section (Required Insert Count=0, Delta Base=0)
     let mut qpack = vec![0x00, 0x00];
     // Static indexed :method = POST (index 20 -> 0xC0 | 20 = 0xD4)

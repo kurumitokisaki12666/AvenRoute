@@ -326,7 +326,12 @@ async fn handle_client(
                     Ok(Ok(PendingPolicy { router, format: fmt, warnings: mut warns, caches })) => {
                         // No cache writes from a timed-out parse can become visible.
                         // Publish only after the router swap, under the reload permit.
-                        *state.router.write().map_err(|_| io::Error::other("router unavailable"))? = router;
+                        {
+                            let mut active = state.router.write().map_err(|_| io::Error::other("router unavailable"))?;
+                            router.outbounds().set_smart_takeover(active.outbounds().smart_takeover());
+                            active.outbounds().invalidate_routes();
+                            *active = router;
+                        }
                         state.health_check_reload.notify_one();
                         match work.run(move || Ok(caches.publish())).await {
                             Ok(messages) => warns.extend(messages),
@@ -424,6 +429,7 @@ async fn handle_client(
                     tun_cfg.enable = true;
                     tun_cfg.device = Some(format!("fd-sock:{sock}"));
                     tun_cfg.mtu = Some(mtu);
+                    tun_cfg.ipv6 = payload.get("ipv6").and_then(Value::as_bool).unwrap_or(false);
                     tun_cfg.auto_route = false;
                     tun_cfg.dns_hijack = vec!["any:53".to_owned(), "tcp://any:53".to_owned()];
                     tun_cfg.sniff_tcp = true;
@@ -475,7 +481,7 @@ async fn handle_client(
                 state.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_empty(&mut stream, 204).await
             }
-            _ if path.starts_with("/group/") && path.ends_with("/delay") => {
+            ("GET", _) if path.starts_with("/group/") && path.len() > 13 && path.ends_with("/delay") => {
                 let router = state.current_router();
                 let raw_name = &path["/group/".len()..path.len() - "/delay".len()];
                 let name = url_decode(raw_name);

@@ -137,21 +137,20 @@ impl Router {
                 RawRule::Structured{kind,value,target,..} => format!("{kind},{value},{target}"),
             };
             let kind = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
-            // A second, healthy source must not mask a failed policy dependency in strict mode,
-            // but in tolerant mode allow importing templates whose remote rule-providers are
-            // temporarily unreachable (e.g. GitHub blocked before VPN starts).
-            if kind == "RULE-SET" && let Some(name) = line.split(',').nth(1).map(str::trim)
-                && rule_sets.get(name).is_some_and(Vec::is_empty)
+            // Never allow malformed catch-alls or unavailable policy dependencies
+            // to silently widen access to the next rule.
+            if matches!(kind.as_str(), "MATCH" | "FINAL") {
+                let valid = match &raw {
+                    RawRule::Mihomo(s) => s.split_once(',').is_some_and(|(_, t)| !t.trim().is_empty() && !t.contains(',')),
+                    RawRule::Structured { target, .. } => !target.trim().is_empty(),
+                    _ => false,
+                };
+                if !valid { return Err(strict_policy_error(format!("rule #{}: invalid terminal target", index+1))); }
+            }
+            if kind == "RULE-SET" && line.split(',').nth(1).map(str::trim)
+                .and_then(|name| rule_sets.get(name)).is_none_or(Vec::is_empty)
             {
-                if strict_routing {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData,
-                        format!("rule #{}: rule-provider `{name}` has no usable entries", index + 1)));
-                }
-                warnings.push(format!(
-                    "rule #{}: rule-provider `{name}` has no usable entries (skipped until refreshed)",
-                    index + 1
-                ));
-                continue;
+                return Err(strict_policy_error(format!("rule #{}: unavailable rule provider", index+1)));
             }
             summaries.clear();
             if matches!(kind.as_str(),"GEOSITE"|"AND"|"OR"|"NOT"|"NETWORK") {
@@ -213,7 +212,10 @@ impl Router {
 
     pub fn set_mode(&self, mode: RouteMode) {
         if let Ok(mut guard) = self.mode.write() {
-            *guard = mode;
+            if *guard != mode {
+                *guard = mode;
+                self.outbounds.invalidate_routes();
+            }
         }
     }
 
@@ -515,14 +517,14 @@ fn compile_raw_rule(
                 };
                 (kind, pattern.trim().to_owned(), override_target.unwrap_or(target.trim()).to_owned(), false)
             } else if kind == "MATCH" || kind == "FINAL" {
-                if strict && (parts.len() != 2 || parts[1].is_empty()) {
+                if parts.len() != 2 || parts[1].is_empty() {
                     warnings.push(format!("{kind} requires exactly one outbound target"));
                     return;
                 }
                 let target = parts
                     .get(1)
                     .copied()
-                    .unwrap_or("DIRECT")
+                    .unwrap_or("REJECT")
                     .to_owned();
                 (kind, String::new(), target, false)
             } else if parts.len() >= 3 {
@@ -730,6 +732,26 @@ mod tests {
     use super::*;
     use crate::config::DnsConfig;
     use crate::dns::DnsResolver;
+
+    #[tokio::test]
+    async fn fail_closed_and_revoke_mode() {
+        let dns = Arc::new(DnsResolver::new(&DnsConfig::default()));
+        let out = Arc::new(OutboundManager::new(vec![], &HashMap::new(), vec![], dns, vec![]));
+        let make = |rule: &str| Router::new(vec![RawRule::Mihomo(rule.into())],
+            &HashMap::new(), "REJECT".into(), "REJECT".into(), RouteMode::Rule,
+            out.clone(), Arc::new(GeoIpDb::load(None,None)), false, Sites::default());
+        for rule in ["MATCH","FINAL","MATCH, ","FINAL,,DIRECT","RULE-SET,missing,REJECT"] {
+            assert!(make(rule).is_err());
+        }
+        let router = make("MATCH,REJECT").unwrap();
+        let epoch = out.routes();
+        router.set_mode(RouteMode::Direct);
+        assert!(epoch.has_changed().unwrap());
+        let epoch = out.routes();
+        router.set_mode(RouteMode::Rule);
+        assert!(epoch.has_changed().unwrap());
+        assert_eq!(router.decide_udp(&Target::new("test.invalid", 1234).unwrap()).await.0, "REJECT");
+    }
 
     #[tokio::test]
     async fn merged_first_match() {

@@ -5,6 +5,7 @@ pub mod grpc;
 pub mod http;
 mod mux;
 pub mod hysteria2;
+pub(crate) mod hy2_udp;
 pub mod reality;
 pub mod shadowsocks;
 pub mod socks5;
@@ -124,13 +125,20 @@ struct ProxyGroupState {
     kind: GroupKind,
     members: Vec<String>,
     selected: RwLock<String>,
+    last_change: RwLock<Option<Instant>>,
     test_url: String,
     interval: Duration,
     rr_counter: AtomicUsize,
     icon: Option<String>,
 }
 
+fn next_epoch() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct OutboundManager {
+    epoch: tokio::sync::watch::Sender<usize>,
     entries: HashMap<String, OutboundEntry>,
     group_order: Vec<String>,
     vmess_mux: HashMap<String, mux::Client>,
@@ -308,6 +316,7 @@ impl OutboundManager {
                 kind: GroupKind::parse(&group.group_type),
                 members,
                 selected: RwLock::new(initial),
+                last_change: RwLock::new(None),
                 test_url: group
                     .url
                     .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned()),
@@ -348,12 +357,21 @@ impl OutboundManager {
             group_order,
             anytls_clients,
             delay_history: RwLock::new(HashMap::new()),
+            epoch: tokio::sync::watch::channel(next_epoch()).0,
             smart_takeover: std::sync::atomic::AtomicBool::new(false),
             dns,
             blocked_local_ports,
             unified_delay: true,
             warnings,
         }
+    }
+
+    pub(crate) fn routes(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.epoch.subscribe()
+    }
+
+    pub(crate) fn invalidate_routes(&self) {
+        self.epoch.send_replace(next_epoch());
     }
 
     pub fn set_smart_takeover(&self, enabled: bool) {
@@ -415,7 +433,7 @@ impl OutboundManager {
                             .ok()
                             .filter(|s| !s.is_empty())
                             .map(|s| s.clone())
-                            .unwrap_or_else(|| group.members[0].clone()),
+                            .unwrap_or_else(|| "REJECT".to_owned()),
                     };
                 }
                 _ => return current,
@@ -832,8 +850,11 @@ impl OutboundManager {
                 format!("`{member_name}` is not a member of `{group_name}`"),
             ));
         }
-        if let Ok(mut selected) = group.selected.write() {
+        let mut selected = group.selected.write().map_err(|_| io::Error::other("selection unavailable"))?;
+        if *selected != member_name {
             *selected = member_name.to_owned();
+            if let Ok(mut t) = group.last_change.write() { *t = Some(Instant::now()); }
+            self.invalidate_routes();
         }
         Ok(())
     }
@@ -927,8 +948,13 @@ impl OutboundManager {
                 ));
             }
         };
+        let epoch = self.routes();
         let mut results = HashMap::with_capacity(members.len());
+        parse_http_url(url)?;
+        static GLOBAL_PROBES: Semaphore = Semaphore::const_new(16);
+        let deadline = time::Instant::now() + Duration::from_millis(timeout_ms.clamp(200,15000) + 12_000);
         let probes = stream::iter(members).map(|member| async move {
+            let _slot = GLOBAL_PROBES.acquire().await.expect("static semaphore");
             let probe_url = if member.eq_ignore_ascii_case("DIRECT") {
                 "http://connect.rom.miui.com/generate_204"
             } else {
@@ -941,59 +967,40 @@ impl OutboundManager {
             (member, ms)
         });
         let mut unordered = probes.buffer_unordered(16);
-        while let Some((member, ms)) = unordered.next().await {
+        while let Ok(Some((member, ms))) = time::timeout_at(deadline, unordered.next()).await {
             results.insert(member, ms);
         }
         if let Some(OutboundEntry::Group(group)) = self.entries.get(group_name)
             && matches!(group.kind, GroupKind::UrlTest)
-            && self.smart_takeover()
+            && self.smart_takeover() && !epoch.has_changed().unwrap_or(true)
         {
-            self.apply_smart_selection(group);
+            self.apply_smart_selection(group, &results);
         }
         Ok(results)
     }
 
-    fn apply_smart_selection(&self, group: &ProxyGroupState) {
-        let current = group.selected.read().map(|s| s.clone()).unwrap_or_default();
-        let current_score = self.health_score(&current).unwrap_or(0);
-        let current_failed_last = self
-            .delay_history
-            .read()
-            .ok()
-            .and_then(|m| m.get(&current).and_then(|h| h.back().copied()))
-            == Some(0);
-
-        let mut best_name: Option<String> = None;
-        let mut best_score: u8 = 0;
-        for m in &group.members {
-            if let Some(sc) = self.health_score(m)
-                && sc > best_score
-            {
-                best_score = sc;
-                best_name = Some(m.clone());
-            }
-        }
-        let Some(candidate) = best_name else {
-            return;
-        };
-        // Bettbox "lazy" sticky hysteresis: keep current node A while healthy;
-        // only switch to B when A failed its latest probe, A degraded (<60 & B>=75),
-        // or B beats A by >= 12 health points.
-        let should_switch = current.is_empty()
-            || !group.members.contains(&current)
-            || (current_failed_last && best_score >= 40)
-            || (current_score < 60 && best_score >= 75)
-            || best_score >= current_score.saturating_add(12);
-        if should_switch
-            && candidate != current
-            && let Ok(mut selected) = group.selected.write()
-        {
-            *selected = candidate;
+    fn apply_smart_selection(&self, group: &ProxyGroupState, results: &HashMap<String,u16>) {
+        let Ok(mut selected) = group.selected.write() else { return };
+        let Ok(histories) = self.delay_history.read() else { return };
+        let Ok(mut last) = group.last_change.write() else { return };
+        let Some(current_ms) = results.get(&*selected) else { return };
+        if histories.get(&*selected).and_then(|h| h.back()) != Some(current_ms) { return; }
+        let failed = *current_ms == 0;
+        if !failed && last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) { return; }
+        let current = histories.get(&*selected).and_then(compute_health_score).unwrap_or(0);
+        let best = group.members.iter().filter_map(|name| {
+            if name == &*selected || *results.get(name)? == 0 { return None; }
+            let h = histories.get(name)?;
+            if h.back() != results.get(name) || (!failed && h.len() < 3) { return None; }
+            Some((compute_health_score(h)?, name))
+        }).max_by_key(|(score,_)| *score);
+        if let Some((score,name)) = best && score >= if failed { 40 } else { current.saturating_add(12) } {
+            selected.clone_from(name);
+            *last = Some(Instant::now());
+            self.invalidate_routes();
         }
     }
 
-    /// Run one independent timer per automatic group. The caller cancels this
-    /// future on reload, dropping any in-flight probes for this manager.
     pub async fn run_auto_checks(&self) {
         let slots = Semaphore::new(AUTO_PROBE_CONCURRENCY);
         futures_util::future::join_all(self.entries.values().filter_map(|entry| match entry {
@@ -1018,6 +1025,7 @@ impl OutboundManager {
     }
 
     async fn refresh_auto_group(&self, group: &ProxyGroupState, slots: &Semaphore) {
+        let epoch = self.routes();
         let probes = stream::iter(0..group.members.len()).map(|index| async move {
             let _slot = slots.acquire().await.expect("probe semaphore is never closed");
             let delay = self.test_delay(&group.members[index], &group.test_url, 4000).await.ok();
@@ -1039,14 +1047,17 @@ impl OutboundManager {
             GroupKind::UrlTest => {
                 let mut unordered = probes.buffer_unordered(AUTO_PROBE_CONCURRENCY);
                 let mut best = None;
+                let mut results = HashMap::new();
                 while let Some((index, delay)) = unordered.next().await {
+                    results.insert(group.members[index].clone(), delay.unwrap_or(0));
                     if let Some(delay) = delay {
                         let candidate = (delay, index);
                         best = Some(best.map_or(candidate, |old| candidate.min(old)));
                     }
                 }
+                if epoch.has_changed().unwrap_or(true) { return; }
                 if self.smart_takeover() {
-                    self.apply_smart_selection(group);
+                    self.apply_smart_selection(group, &results);
                     return;
                 }
                 best.map(|(_, index)| index)
@@ -1056,7 +1067,10 @@ impl OutboundManager {
         if let Some(index) = winner
             && let Ok(mut selected) = group.selected.write()
         {
-            selected.clone_from(&group.members[index]);
+            if *selected != group.members[index] {
+                selected.clone_from(&group.members[index]);
+                self.invalidate_routes();
+            }
         }
     }
 
@@ -1460,6 +1474,26 @@ proxies:
             result.is_ok(),
             "valid split status line rejected: {result:?}"
         );
+    }
+
+    #[test]
+    fn smart_excludes_latest_failure_and_invalidates_udp() {
+        let config = crate::config::load_config(Some(std::path::Path::new("test.yaml")),
+            "proxy-groups: [{name: auto, type: url-test, proxies: [A, B]}]").unwrap();
+        let manager = OutboundManager::new(vec![], &HashMap::new(), config.proxy_groups,
+            Arc::new(DnsResolver::new(&crate::config::DnsConfig::default())), vec![]);
+        let Some(OutboundEntry::Group(group)) = manager.entries.get("auto") else { panic!() };
+        let epoch = manager.routes();
+        for _ in 0..9 { manager.record_delay_sample("A", 20); }
+        manager.record_delay_sample("A", 0);
+        manager.record_delay_sample("B", 400);
+        assert_eq!(manager.health_score("A"), Some(67));
+        manager.apply_smart_selection(group, &HashMap::from([("A".into(), 0), ("B".into(), 400)]));
+        assert_eq!(manager.resolve_leaf_name("auto"), "B");
+        assert!(epoch.has_changed().unwrap());
+        let epoch = manager.routes();
+        manager.select_proxy("auto", "A").unwrap();
+        assert!(epoch.has_changed().unwrap());
     }
 
     #[tokio::test]

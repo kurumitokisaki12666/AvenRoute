@@ -65,6 +65,17 @@ fn static_bind_conflicts_respect_dynamic_ports_and_interfaces() {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "android")]
+    if let Some(owner) = std::env::var("KAZENLO_OWNER_PID").ok().and_then(|s| s.parse::<i32>().ok()).filter(|pid| *pid > 1) {
+        // Android can kill the whole Java process without calling Service.onDestroy.
+        // Signal zero probes existence only. Never signal the parent.
+        std::thread::Builder::new().name("vpn-owner".into()).spawn(move || loop {
+            if unsafe { libc::kill(owner, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                std::process::exit(0);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })?;
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--check") {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

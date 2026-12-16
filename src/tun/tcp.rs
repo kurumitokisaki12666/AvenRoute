@@ -13,8 +13,8 @@ use tokio::task::AbortHandle;
 use super::packet::IpPacket;
 use crate::ip_device::IpDevice;
 
-const SOCKET_BUFFER: usize = 512 * 1024;
-const MAX_FLOWS: usize = 2048;
+const SOCKET_BUFFER: usize = if cfg!(target_os = "android") { 64 * 1024 } else { 512 * 1024 };
+const MAX_FLOWS: usize = if cfg!(target_os = "android") { 512 } else { 2048 };
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -156,7 +156,7 @@ impl TcpLayer {
             }
             true
         });
-        for _ in 0..32 {
+        for pass in 0..8 {
             if matches!(
                 self.iface
                     .poll(Instant::now(), &mut self.device, &mut self.sockets),
@@ -164,6 +164,7 @@ impl TcpLayer {
             ) {
                 break;
             }
+            if pass == 7 { cx.waker().wake_by_ref(); }
         }
         for packet in self.device.tx_queue.drain(..) {
             transmit(packet);

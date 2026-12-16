@@ -190,7 +190,7 @@ pub fn bind<T>(_: &T, _: SocketAddr) -> io::Result<()> {
 }
 #[cfg(unix)]
 fn set_udp_buffers_raw(fd: std::os::fd::RawFd) {
-    let size: libc::c_int = 4 * 1024 * 1024;
+    let size: libc::c_int = if cfg!(target_os = "android") { 256 * 1024 } else { 4 * 1024 * 1024 };
     unsafe {
         libc::setsockopt(
             fd,
@@ -228,8 +228,8 @@ pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {
         TcpSocket::new_v6()?
     };
     let _ = s.set_nodelay(true);
-    let _ = s.set_recv_buffer_size(2 * 1024 * 1024);
-    let _ = s.set_send_buffer_size(2 * 1024 * 1024);
+    let _ = s.set_recv_buffer_size(if cfg!(target_os = "android") { 256 * 1024 } else { 2 * 1024 * 1024 });
+    let _ = s.set_send_buffer_size(if cfg!(target_os = "android") { 256 * 1024 } else { 2 * 1024 * 1024 });
     bind(&s, addr)?;
     let stream = s.connect(addr).await?;
     let _ = stream.set_nodelay(true);

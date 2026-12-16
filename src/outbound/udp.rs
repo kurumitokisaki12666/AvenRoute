@@ -1135,6 +1135,30 @@ mod tests {
                 .unwrap();
             assert_eq!(reply, payload);
         }
+        // Also verify New + Keep on one bidirectional association. The independent
+        // reference only provides the server side; AvenRoute sends every frame.
+        let target = Target::new("127.0.0.1", echo_port).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (incoming, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let driver = run_udp_session(&cfg, target, &dns, rx, |_| {}, |reply| {
+            incoming.send(reply.to_vec()).is_ok()
+        });
+        let verify = async {
+            for (i, size) in [16, 4000, 1200, 64].into_iter().enumerate() {
+                let payload = vec![i as u8; size];
+                tx.send(payload.clone()).await.unwrap();
+                let data = replies.recv().await.unwrap();
+                assert_eq!(data.len(), payload.len());
+                assert!(data == payload);
+            }
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = driver => panic!("premature UDP closure: {result:?}"),
+                () = verify => {}
+            }
+        }).await.unwrap();
+
     }
 
     #[tokio::test]

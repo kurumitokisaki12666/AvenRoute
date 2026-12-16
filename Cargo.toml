@@ -16,11 +16,12 @@ required-features = ["full"]
 [features]
 default = ["full"]
 openwrt = ["blake3/pure"]
-full = ["dep:windows-sys", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
+full = ["dep:ml-kem", "dep:windows-sys", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
 # Keep the native build toolchain optional for the default rustls build.
 chrome-tls = ["full", "dep:brotli-decompressor", "dep:rama-boring", "dep:rama-boring-tokio", "dep:webpki-root-certs"]
 
 [dependencies]
+ml-kem = { version = "0.3.8", optional = true, features = ["getrandom", "zeroize"] }
 ruzstd = "0.9.1"
 brotli-decompressor = { version = "5", optional = true }
 rama-boring = { version = "0.6.20", optional = true }

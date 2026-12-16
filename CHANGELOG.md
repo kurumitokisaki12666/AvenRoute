@@ -4,7 +4,7 @@
 
 - Reject malformed terminal rules and missing rule sets, default unmatched YAML/JSON routes to REJECT and invalidate UDP on policy changes.
 - Queue UDP before routing, bound TUN memory, validate dual-stack ingress and isolate fake destinations.
-- Keep Vision decoders alive across writes, authenticate and multiplex Hy2 UDP with bounded reassembly, reuse SS session keys.
+- Negotiate X25519MLKEM768 or X25519 with REALITY. Keep Vision decoders alive across writes, authenticate and multiplex Hy2 UDP with bounded reassembly, reuse SS session keys.
 - Bound group probes and avoid failed Smart choices. Monitor the Android owner process.
 
 ## 0.3.4

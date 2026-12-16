@@ -410,6 +410,9 @@ async fn fetch_provider_content<T:Send+'static>(
         let url=url.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"HTTP provider missing URL"))?;
         match client.get(url).send().await{
             Ok(resp) if resp.status().is_success()=>Some(read_provider_response(resp).await),
+            Err(err) if err.is_timeout() => Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut, "HTTP provider download failed: timed out",
+            ))),
             _=>Some(Err(io::Error::other("HTTP provider download failed"))),
         }
     }else if kind.eq_ignore_ascii_case("file"){None}

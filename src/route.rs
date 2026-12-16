@@ -150,7 +150,8 @@ impl Router {
             if kind == "RULE-SET" && line.split(',').nth(1).map(str::trim)
                 .and_then(|name| rule_sets.get(name)).is_none_or(Vec::is_empty)
             {
-                return Err(strict_policy_error(format!("rule #{}: unavailable rule provider", index+1)));
+                let name = line.split(',').nth(1).unwrap_or("").trim();
+                return Err(strict_policy_error(format!("rule #{}: unavailable rule provider `{name}`", index+1)));
             }
             summaries.clear();
             if matches!(kind.as_str(),"GEOSITE"|"AND"|"OR"|"NOT"|"NETWORK") {

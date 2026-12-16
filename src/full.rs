@@ -462,6 +462,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
                             // A concurrent subscription switch supersedes this bootstrap.
                             let Ok(mut guard) = shared.write() else { return };
                             if !Arc::ptr_eq(&guard, &expected) { return; }
+                            guard.outbounds().invalidate_routes();
                             updated.set_mode(guard.mode());
                             expected = Arc::new(updated);
                             *guard = Arc::clone(&expected);

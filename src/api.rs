@@ -592,9 +592,12 @@ async fn reload_router_from_path(
     // swap the router when immutable process settings would be ignored.
     let restart = || io::Error::new(io::ErrorKind::Unsupported,
         "listener, credentials, connection limit, TUN or Fake-IP change requires a restart");
-    if compatible_only && (cfg.secret != state.secret
+    if cfg.secret != state.secret
         || cfg.authentication.as_slice() != state.authentication.as_ref()
-        || cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
+    {
+        return Err(restart());
+    }
+    if compatible_only && (cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
         || state.active_tun.as_ref().is_some_and(|active| *active != cfg.tun)) {
         return Err(restart());
     }
@@ -607,7 +610,7 @@ async fn reload_router_from_path(
         cfg.warnings.push("strict-routing downgraded true -> false".into());
     }
     if let Err(err) = current.outbounds().dns().validate_reload(&cfg.dns) {
-        if compatible_only {
+        if compatible_only || !cfg!(target_os = "android") {
             return Err(err);
         }
         // In hot-reload mode (e.g. Android resident core switching between

@@ -214,6 +214,35 @@ mod tests {
     use tokio::time::{Duration, timeout};
 
     #[tokio::test]
+    async fn alias_isolation_and_cross_port_reply() {
+        timeout(Duration::from_secs(3), async {
+            let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let pool = FlowPool::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut before = None;
+            for alias in ["198.18.0.1:1234", "198.18.0.2:1234"] {
+                let destination = alias.parse().unwrap();
+                let key = FlowKey {
+                    source: "192.0.2.9:2300".parse().unwrap(),
+                    destination,
+                    peer: a.local_addr().unwrap(),
+                    generation: 3,
+                };
+                let tx = tx.clone();
+                pool.send(key, b"query", move |source, _| tx.send(source).is_ok()).unwrap();
+                let (_,nat) = a.recv_from(&mut [0; 8]).await.unwrap();
+                assert_ne!(before, Some(nat));
+                before = Some(nat);
+                a.send_to(b"reply",nat).await.unwrap();
+                assert_eq!(rx.recv().await, Some(destination));
+                b.send_to(b"cross",nat).await.unwrap();
+                assert_eq!(rx.recv().await, Some(b.local_addr().unwrap()));
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_fifo_and_policy_replacement() {
         let key = (
             "127.0.0.1:1".parse().unwrap(),

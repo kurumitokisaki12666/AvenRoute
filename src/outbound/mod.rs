@@ -980,8 +980,9 @@ impl OutboundManager {
     }
 
     fn apply_smart_selection(&self, group: &ProxyGroupState, results: &HashMap<String,u16>) {
-        let Ok(mut selected) = group.selected.write() else { return };
+        // Keep lock order identical to snapshot_proxies, including with a queued writer.
         let Ok(histories) = self.delay_history.read() else { return };
+        let Ok(mut selected) = group.selected.write() else { return };
         let Ok(mut last) = group.last_change.write() else { return };
         let Some(current_ms) = results.get(&*selected) else { return };
         if histories.get(&*selected).and_then(|h| h.back()) != Some(current_ms) { return; }

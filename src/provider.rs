@@ -151,22 +151,12 @@ pub struct LoadedProviders {
 impl LoadedProviders {
     // Test presence before policy deduplication: two valid sources may name
     // the same node. A working rule list cannot replace missing proxy nodes.
-    pub(crate) fn require_available(&self, cfg: &crate::config::AppConfig, check_only: bool) -> io::Result<()> {
+    pub(crate) fn require_available(&self, cfg: &crate::config::AppConfig, _check_only: bool) -> io::Result<()> {
         let mut missing = Vec::new();
-        let all_proxies_remote_http = !cfg.proxy_providers.is_empty()
-            && cfg.proxy_providers.values().all(|p| p.provider_type.eq_ignore_ascii_case("http"));
-        if !cfg.proxy_providers.is_empty()
-            && self.proxy_sets.values().all(Vec::is_empty)
-            && (cfg.strict_routing || (!check_only && !all_proxies_remote_http))
-        {
+        if !cfg.proxy_providers.is_empty() && self.proxy_sets.values().all(Vec::is_empty) {
             missing.push("proxy-providers");
         }
-        let all_rules_remote_http = !cfg.rule_providers.is_empty()
-            && cfg.rule_providers.values().all(|p| p.provider_type.eq_ignore_ascii_case("http"));
-        if !cfg.rule_providers.is_empty()
-            && self.rule_sets.values().all(Vec::is_empty)
-            && (cfg.strict_routing || !all_rules_remote_http)
-        {
+        if !cfg.rule_providers.is_empty() && self.rule_sets.values().all(Vec::is_empty) {
             missing.push("rule-providers");
         }
         if missing.is_empty() {
@@ -279,7 +269,7 @@ pub(crate) async fn load_all_with_work(
             let prefer_fresh_cache = !work.check_only
                 && !work.offline
                 && work.proxy_url.is_none()
-                && cfg.path.is_some();
+                && cfg.interval.is_some() && cfg.path.is_some();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
                 (cfg.path.as_deref(), base_dir), work, FetchPolicy {
                     fallback_on_parse_error: true,
@@ -310,7 +300,7 @@ pub(crate) async fn load_all_with_work(
             let prefer_fresh_cache = !work.check_only
                 && !work.offline
                 && work.proxy_url.is_none()
-                && effective_path.is_some();
+                && (cfg.interval.is_some() || auto_cache.is_some()) && effective_path.is_some();
             let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
                 (effective_path, base_dir), work, FetchPolicy {
                     fallback_on_parse_error: !strict || format.as_deref() == Some("mrs"),

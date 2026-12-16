@@ -172,7 +172,32 @@ fn build_ipv4_udp_packet(
     pkt[22..24].copy_from_slice(&destination.port().to_be_bytes());
     pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
     pkt[28..].copy_from_slice(payload);
+    let udp_csum = ipv4_udp_checksum(source.ip().octets(), destination.ip().octets(), &pkt[20..]);
+    pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
     Some(pkt)
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
+fn ipv4_udp_checksum(src: [u8; 4], dst: [u8; 4], udp_segment: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum += u32::from(u16::from_be_bytes([src[0], src[1]]));
+    sum += u32::from(u16::from_be_bytes([src[2], src[3]]));
+    sum += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
+    sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
+    sum += 17u32; // UDP protocol
+    sum += udp_segment.len() as u32;
+    let mut chunks = udp_segment.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += u32::from(u16::from_be_bytes([last, 0]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let res = !(sum as u16);
+    if res == 0 { 0xFFFF } else { res }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android", test))]

@@ -284,12 +284,21 @@ async fn handle_client(
             }
             ("PATCH", "/configs") => {
                 let router = state.current_router();
-                if let Ok(payload) = serde_json::from_slice::<Value>(body)
-                    && let Some(mode_str) = payload.get("mode").and_then(Value::as_str)
-                    && let Some(mode) = RouteMode::parse(mode_str)
-                {
-                    router.set_mode(mode);
-                    return write_empty(&mut stream, 204).await;
+                if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+                    let mut applied = false;
+                    if let Some(mode_str) = payload.get("mode").and_then(Value::as_str)
+                        && let Some(mode) = RouteMode::parse(mode_str)
+                    {
+                        router.set_mode(mode);
+                        applied = true;
+                    }
+                    if let Some(smart) = payload.get("smart-takeover").and_then(Value::as_bool) {
+                        router.outbounds().set_smart_takeover(smart);
+                        applied = true;
+                    }
+                    if applied {
+                        return write_empty(&mut stream, 204).await;
+                    }
                 }
                 write_json(&mut stream, 400, &json!({ "message": "invalid config patch" })).await
             }
@@ -465,6 +474,26 @@ async fn handle_client(
                 }
                 state.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_empty(&mut stream, 204).await
+            }
+            _ if path.starts_with("/group/") && path.ends_with("/delay") => {
+                let router = state.current_router();
+                let raw_name = &path["/group/".len()..path.len() - "/delay".len()];
+                let name = url_decode(raw_name);
+                let url = extract_query_param(query, "url")
+                    .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned());
+                let timeout_ms = extract_query_param(query, "timeout")
+                    .and_then(|t| t.parse::<u64>().ok())
+                    .unwrap_or(5000);
+                match router
+                    .outbounds()
+                    .test_group_delays(&name, &url, timeout_ms)
+                    .await
+                {
+                    Ok(map) => write_json(&mut stream, 200, &json!(map)).await,
+                    Err(err) => {
+                        write_json(&mut stream, 404, &json!({ "message": err.to_string() })).await
+                    }
+                }
             }
             _ if path.starts_with("/proxies/") => {
                 let router = state.current_router();

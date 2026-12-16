@@ -40,6 +40,10 @@ pub(super) async fn read_prefix(
                 Ok(Some(hello)) => hello.client_hello().server_name().map(str::to_owned),
                 Err(_) => None,
             }
+        } else if !matches!(prefix[0], b'G' | b'P' | b'H' | b'D' | b'O' | b'C' | b'T') {
+            // Fast 0ms exit for binary protocols (online games, MTProto, SSH, etc.)
+            // instead of stalling 350ms waiting for HTTP headers.
+            return Ok((None, prefix));
         } else {
             match http_host(&prefix) {
                 None => continue,

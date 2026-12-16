@@ -8,8 +8,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
 const MAX_FLOWS: usize = 1024;
-const QUEUE_SIZE: usize = 128;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const QUEUE_SIZE: usize = 512;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct FlowKey {
@@ -19,8 +19,15 @@ pub(super) struct FlowKey {
     pub generation: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ConeKey {
+    source: SocketAddr,
+    ipv4: bool,
+    generation: usize,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct FlowPool(Arc<Mutex<HashMap<FlowKey, mpsc::Sender<Vec<u8>>>>>);
+pub(super) struct FlowPool(Arc<Mutex<HashMap<ConeKey, mpsc::Sender<(SocketAddr, Vec<u8>)>>>>);
 
 impl FlowPool {
     pub(super) fn send(
@@ -29,9 +36,14 @@ impl FlowPool {
         payload: &[u8],
         reply: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) {
+        let cone = ConeKey {
+            source: key.source,
+            ipv4: key.peer.is_ipv4(),
+            generation: key.generation,
+        };
         let mut flows = self.0.lock().unwrap();
-        if let Some(tx) = flows.get(&key) {
-            match tx.try_send(payload.to_vec()) {
+        if let Some(tx) = flows.get(&cone) {
+            match tx.try_send((key.peer, payload.to_vec())) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
                 Err(mpsc::error::TrySendError::Closed(_)) => (),
             }
@@ -41,19 +53,19 @@ impl FlowPool {
             return;
         }
         let (tx, rx) = mpsc::channel(QUEUE_SIZE);
-        if tx.try_send(payload.to_vec()).is_ok() {
-            flows.insert(key, tx);
+        if tx.try_send((key.peer, payload.to_vec())).is_ok() {
+            flows.insert(cone, tx);
             tokio::spawn(run_flow(key.peer, rx, reply));
         }
     }
 }
 
 async fn run_flow(
-    peer: SocketAddr,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    initial_peer: SocketAddr,
+    mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     mut reply: impl FnMut(&[u8]) -> bool,
 ) {
-    let bind = if peer.is_ipv4() {
+    let bind = if initial_peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
@@ -61,7 +73,7 @@ async fn run_flow(
     let Ok(socket) = UdpSocket::bind(bind).await else {
         return;
     };
-    if crate::egress::bind(&socket,peer).is_err() || socket.connect(peer).await.is_err() {
+    if crate::egress::bind(&socket, initial_peer).is_err() {
         return;
     }
     let mut buffer = vec![0; 65_535];
@@ -71,14 +83,14 @@ async fn run_flow(
         tokio::select! {
             _ = &mut idle => break,
             packet = rx.recv() => {
-                let Some(packet) = packet else { break };
-                if !matches!(timeout(Duration::from_secs(4), socket.send(&packet)).await, Ok(Ok(_))) {
+                let Some((peer, packet)) = packet else { break };
+                if !matches!(timeout(Duration::from_secs(4), socket.send_to(&packet, peer)).await, Ok(Ok(_))) {
                     break;
                 }
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
             }
-            result = socket.recv(&mut buffer) => {
-                let Ok(n) = result else { break };
+            result = socket.recv_from(&mut buffer) => {
+                let Ok((n, _from)) = result else { break };
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 if !reply(&buffer[..n]) { break; }
             }

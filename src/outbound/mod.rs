@@ -135,11 +135,50 @@ pub struct OutboundManager {
     group_order: Vec<String>,
     vmess_mux: HashMap<String, mux::Client>,
     anytls_clients: HashMap<String, Arc<anytls::Client>>,
-    delays: RwLock<HashMap<String, u16>>,
+    delay_history: RwLock<HashMap<String, std::collections::VecDeque<u16>>>,
+    smart_takeover: std::sync::atomic::AtomicBool,
     dns: Arc<DnsResolver>,
     blocked_local_ports: Vec<u16>,
     unified_delay: bool,
     pub warnings: Vec<String>,
+}
+
+const DELAY_HISTORY_LIMIT: usize = 10;
+
+/// Bettbox-style node health score (0..=100) from the last <= 10 delay samples.
+/// - Availability (up to 55 pts): heaviest weight; drops/timeouts hurt sharply.
+/// - Stability / Low Jitter (up to 25 pts): rewards consistent RTT over wild spikes.
+/// - Latency (up to 20 pts): lower median RTT scores higher, never overriding stability.
+/// - Recency penalty: if the latest probe timed out (0), apply -25 so newly dead nodes demote fast.
+fn compute_health_score(history: &std::collections::VecDeque<u16>) -> Option<u8> {
+    if history.is_empty() {
+        return None;
+    }
+    let total = history.len() as f64;
+    let mut ok: Vec<u16> = history.iter().copied().filter(|&d| d > 0).collect();
+    if ok.is_empty() {
+        return Some(0);
+    }
+    let avail_ratio = ok.len() as f64 / total;
+    let avail_pts = avail_ratio.powf(1.5) * 55.0;
+
+    ok.sort_unstable();
+    let median = ok[ok.len() / 2] as f64;
+    let mean = ok.iter().map(|&v| v as f64).sum::<f64>() / ok.len() as f64;
+    let mad = ok.iter().map(|&v| (v as f64 - mean).abs()).sum::<f64>() / ok.len() as f64;
+    // Jitter tolerance: <= 20ms MAD gets full 25 pts, >= 220ms MAD gets 0 pts.
+    let jitter_norm = ((mad - 20.0) / 200.0).clamp(0.0, 1.0);
+    let stability_pts = (1.0 - jitter_norm) * 25.0;
+
+    // Latency: <= 60ms gets full 20 pts, >= 900ms gets 0 pts.
+    let lat_norm = ((median - 60.0) / 840.0).clamp(0.0, 1.0);
+    let latency_pts = (1.0 - lat_norm) * 20.0;
+
+    let mut score = avail_pts + stability_pts + latency_pts;
+    if history.back().copied() == Some(0) {
+        score -= 25.0;
+    }
+    Some(score.round().clamp(0.0, 100.0) as u8)
 }
 
 impl OutboundManager {
@@ -308,12 +347,38 @@ impl OutboundManager {
             entries,
             group_order,
             anytls_clients,
-            delays: RwLock::new(HashMap::new()),
+            delay_history: RwLock::new(HashMap::new()),
+            smart_takeover: std::sync::atomic::AtomicBool::new(false),
             dns,
             blocked_local_ports,
             unified_delay: true,
             warnings,
         }
+    }
+
+    pub fn set_smart_takeover(&self, enabled: bool) {
+        self.smart_takeover
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn smart_takeover(&self) -> bool {
+        self.smart_takeover
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_delay_sample(&self, name: &str, delay_ms: u16) {
+        if let Ok(mut map) = self.delay_history.write() {
+            let hist = map.entry(name.to_owned()).or_default();
+            if hist.len() >= DELAY_HISTORY_LIMIT {
+                hist.pop_front();
+            }
+            hist.push_back(delay_ms);
+        }
+    }
+
+    pub fn health_score(&self, name: &str) -> Option<u8> {
+        let map = self.delay_history.read().ok()?;
+        compute_health_score(map.get(name)?)
     }
 
     pub fn with_unified_delay(mut self, enabled: bool) -> Self {
@@ -814,23 +879,117 @@ impl OutboundManager {
             })
         };
 
-        let measured = timeout(deadline, tls::PROBE_STAGE.scope(stage.clone(), probe)).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("delay probe timed out while {}", stage.lock().unwrap()),
-            )
-        })?.map_err(|error| {
-            let phase = if error.to_string().contains("AnyTLS peer rejected") {
-                "anytls auth".to_owned()
-            } else { stage.lock().unwrap().clone() };
-            io::Error::new(error.kind(), format!("{phase}: {error}"))
-        })?;
+        let measured = match timeout(deadline, tls::PROBE_STAGE.scope(stage.clone(), probe)).await {
+            Ok(Ok(d)) => d,
+            Ok(Err(error)) => {
+                self.record_delay_sample(name, 0);
+                let phase = if error.to_string().contains("AnyTLS peer rejected") {
+                    "anytls auth".to_owned()
+                } else {
+                    stage.lock().unwrap().clone()
+                };
+                return Err(io::Error::new(error.kind(), format!("{phase}: {error}")));
+            }
+            Err(_) => {
+                self.record_delay_sample(name, 0);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("delay probe timed out while {}", stage.lock().unwrap()),
+                ));
+            }
+        };
 
-        let elapsed = measured.as_millis().min(u128::from(u16::MAX)) as u16;
-        if let Ok(mut delays) = self.delays.write() {
-            delays.insert(name.to_owned(), elapsed);
-        }
+        let elapsed = (measured.as_millis().min(u128::from(u16::MAX)) as u16).max(1);
+        self.record_delay_sample(name, elapsed);
         Ok(elapsed)
+    }
+
+    /// Native high-speed concurrent group delay test (`GET /group/:name/delay`).
+    /// Runs up to 16 probes concurrently inside Tokio, records all 10-sample
+    /// history entries, and applies Bettbox Smart takeover on auto groups if enabled.
+    pub async fn test_group_delays(
+        &self,
+        group_name: &str,
+        url: &str,
+        timeout_ms: u64,
+    ) -> io::Result<HashMap<String, u16>> {
+        let members: Vec<String> = match self.entries.get(group_name) {
+            Some(OutboundEntry::Group(g)) => g
+                .members
+                .iter()
+                .filter(|m| m.as_str() != "REJECT")
+                .cloned()
+                .collect(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("proxy group `{group_name}` not found"),
+                ));
+            }
+        };
+        let mut results = HashMap::with_capacity(members.len());
+        let probes = stream::iter(members).map(|member| async move {
+            let probe_url = if member.eq_ignore_ascii_case("DIRECT") {
+                "http://connect.rom.miui.com/generate_204"
+            } else {
+                url
+            };
+            let ms = self
+                .test_delay(&member, probe_url, timeout_ms)
+                .await
+                .unwrap_or(0);
+            (member, ms)
+        });
+        let mut unordered = probes.buffer_unordered(16);
+        while let Some((member, ms)) = unordered.next().await {
+            results.insert(member, ms);
+        }
+        if let Some(OutboundEntry::Group(group)) = self.entries.get(group_name)
+            && matches!(group.kind, GroupKind::UrlTest)
+            && self.smart_takeover()
+        {
+            self.apply_smart_selection(group);
+        }
+        Ok(results)
+    }
+
+    fn apply_smart_selection(&self, group: &ProxyGroupState) {
+        let current = group.selected.read().map(|s| s.clone()).unwrap_or_default();
+        let current_score = self.health_score(&current).unwrap_or(0);
+        let current_failed_last = self
+            .delay_history
+            .read()
+            .ok()
+            .and_then(|m| m.get(&current).and_then(|h| h.back().copied()))
+            == Some(0);
+
+        let mut best_name: Option<String> = None;
+        let mut best_score: u8 = 0;
+        for m in &group.members {
+            if let Some(sc) = self.health_score(m)
+                && sc > best_score
+            {
+                best_score = sc;
+                best_name = Some(m.clone());
+            }
+        }
+        let Some(candidate) = best_name else {
+            return;
+        };
+        // Bettbox "lazy" sticky hysteresis: keep current node A while healthy;
+        // only switch to B when A failed its latest probe, A degraded (<60 & B>=75),
+        // or B beats A by >= 12 health points.
+        let should_switch = current.is_empty()
+            || !group.members.contains(&current)
+            || (current_failed_last && best_score >= 40)
+            || (current_score < 60 && best_score >= 75)
+            || best_score >= current_score.saturating_add(12);
+        if should_switch
+            && candidate != current
+            && let Ok(mut selected) = group.selected.write()
+        {
+            *selected = candidate;
+        }
     }
 
     /// Run one independent timer per automatic group. The caller cancels this
@@ -886,6 +1045,10 @@ impl OutboundManager {
                         best = Some(best.map_or(candidate, |old| candidate.min(old)));
                     }
                 }
+                if self.smart_takeover() {
+                    self.apply_smart_selection(group);
+                    return;
+                }
                 best.map(|(_, index)| index)
             }
             _ => None,
@@ -898,14 +1061,14 @@ impl OutboundManager {
     }
 
     pub fn snapshot_proxies(&self) -> Value {
-        let delays = self.delays.read().ok();
+        let history_map = self.delay_history.read().ok();
         let mut map = Map::new();
         for (name, entry) in &self.entries {
-            let delay_history = delays
-                .as_ref()
-                .and_then(|d| d.get(name))
-                .map(|&ms| vec![json!({ "delay": ms })])
+            let hist_opt = history_map.as_ref().and_then(|d| d.get(name));
+            let delay_history: Vec<Value> = hist_opt
+                .map(|h| h.iter().map(|&ms| json!({ "delay": ms })).collect())
                 .unwrap_or_default();
+            let health = hist_opt.and_then(compute_health_score);
 
             let obj = match entry {
                 OutboundEntry::Direct => json!({
@@ -913,18 +1076,21 @@ impl OutboundManager {
                     "type": "Direct",
                     "udp": true,
                     "history": delay_history,
+                    "health": health,
                 }),
                 OutboundEntry::Reject => json!({
                     "name": name,
                     "type": "Reject",
                     "udp": true,
                     "history": delay_history,
+                    "health": health,
                 }),
                 OutboundEntry::Unsupported { kind } => json!({
                     "name": name,
                     "type": format!("Unsupported({kind})"),
                     "udp": false,
                     "history": delay_history,
+                    "health": health,
                 }),
                 OutboundEntry::Proxy(cfg) => json!({
                     "name": name,
@@ -932,6 +1098,7 @@ impl OutboundManager {
                     "server": cfg.server,
                     "udp": cfg.udp.unwrap_or(false),
                     "history": delay_history,
+                    "health": health,
                 }),
                 OutboundEntry::Group(state) => {
                     let now = state.selected.read().map(|s| s.clone()).unwrap_or_default();
@@ -943,12 +1110,17 @@ impl OutboundManager {
                         "icon": state.icon,
                         "udp": true,
                         "history": delay_history,
+                        "health": health,
                     })
                 }
             };
             map.insert(name.clone(), obj);
         }
-        json!({ "proxies": map, "groupOrder": self.group_order })
+        json!({
+            "proxies": map,
+            "groupOrder": self.group_order,
+            "smartTakeover": self.smart_takeover(),
+        })
     }
 
     pub fn snapshot_proxy(&self, name: &str) -> Option<Value> {

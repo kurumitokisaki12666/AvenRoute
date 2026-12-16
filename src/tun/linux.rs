@@ -4,7 +4,7 @@ use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::net::UdpSocket;
 #[cfg(target_os = "linux")]
@@ -97,8 +97,10 @@ pub async fn run_prepared_tun(
     let fd = unsafe { AsyncFd::register(fd) }?;
     // AnyIP uses this internal address as its next hop; kept in 198.19.254.0/30
     // completely outside the 198.18.0.0/16 Fake-IP pool and RFC1918 LAN blocks.
-    let tcp = TcpLayer::new(Ipv4Addr::new(198, 19, 254, 1), None, mtu);
-    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(2048);
+    // Also attach the Android VPN IPv6 gateway so dual-stack games/apps never blackhole IPv6.
+    let tun_v6 = Ipv6Addr::new(0xfd00, 0xa7e0, 0x726f, 0, 0, 0, 0, 1);
+    let tcp = TcpLayer::new(Ipv4Addr::new(198, 19, 254, 1), Some(tun_v6), mtu);
+    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(8192);
     // Leave room to detect and discard oversize packets without parsing a truncated frame.
     let mut buffer = vec![0; mtu + 1];
     {
@@ -114,7 +116,7 @@ pub async fn run_prepared_tun(
             tracker,
             tcp,
             mtu,
-            true,
+            false,
             |cx| receive(&fd, cx, &mut buffer),
             move |raw| {
                 // Bound the queue. TCP can retransmit; UDP is best-effort.
@@ -122,8 +124,19 @@ pub async fn run_prepared_tun(
             },
         ) => result,
         result = async {
-            while let Some(packet) = outgoing.recv().await {
-                transmit(&fd, &packet).await?;
+            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+            while let Some(first) = outgoing.recv().await {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < 64 {
+                    match outgoing.try_recv() {
+                        Ok(pkt) => batch.push(pkt),
+                        Err(_) => break,
+                    }
+                }
+                for packet in &batch {
+                    transmit(&fd, packet).await?;
+                }
             }
             Ok(())
         } => result,

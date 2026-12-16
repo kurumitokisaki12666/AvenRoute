@@ -13,8 +13,8 @@ use tokio::task::AbortHandle;
 use super::packet::IpPacket;
 use crate::ip_device::IpDevice;
 
-const SOCKET_BUFFER: usize = 256 * 1024;
-const MAX_FLOWS: usize = 512;
+const SOCKET_BUFFER: usize = 512 * 1024;
+const MAX_FLOWS: usize = 2048;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -139,7 +139,7 @@ impl TcpLayer {
     ) {
         self.iface
             .poll(Instant::now(), &mut self.device, &mut self.sockets);
-        let mut send_buf = [0; 32768];
+        let mut send_buf = [0; 65536];
         self.flows.retain(|key, flow| {
             let socket = self.sockets.get_mut::<Socket>(flow.socket);
             if matches!(socket.state(), State::Established | State::CloseWait)
@@ -156,7 +156,7 @@ impl TcpLayer {
             }
             true
         });
-        for _ in 0..16 {
+        for _ in 0..32 {
             if matches!(
                 self.iface
                     .poll(Instant::now(), &mut self.device, &mut self.sockets),

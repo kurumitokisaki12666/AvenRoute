@@ -131,7 +131,20 @@ pub async fn dial_quic(
     let quic_crypto = QuicClientConfig::try_from(tls_cfg).map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC TLS config: {e}"))
     })?;
-    let client_cfg = ClientConfig::new(Arc::new(quic_crypto));
+    let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+    if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
+        transport.max_idle_timeout(Some(idle));
+    }
+    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+    transport.send_window(16 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    client_cfg.transport_config(Arc::new(transport));
 
     let bind_addr = if remote.is_ipv4() {
         "0.0.0.0:0"

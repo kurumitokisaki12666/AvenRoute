@@ -78,9 +78,10 @@ wintun = { optional = true, version = "0.5" }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 [profile.router]
 inherits = "release"

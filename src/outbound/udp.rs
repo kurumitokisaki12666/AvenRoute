@@ -29,7 +29,7 @@ use crate::route::Target;
 use super::{transport::Transport, vmess};
 
 const UDP_PROXY_TIMEOUT: Duration = Duration::from_secs(6);
-const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
+const UDP_SESSION_IDLE: Duration = Duration::from_secs(120);
 
 /// Returns true if this proxy protocol supports persistent bidirectional UDP
 /// sessions (essential for real-time mobile/PC games, STUN, and voice chat).
@@ -40,7 +40,9 @@ pub fn supports_persistent_udp(cfg: &ProxyConfig) -> bool {
     }
     if ptype == "vless" {
         let flow = cfg.flow.as_deref().unwrap_or("").trim();
-        return flow.is_empty();
+        return flow.is_empty()
+            || flow.eq_ignore_ascii_case(vision::FLOW)
+            || flow.eq_ignore_ascii_case("xtls-rprx-vision-udp443");
     }
     false
 }
@@ -69,6 +71,7 @@ pub async fn run_udp_session(
             let bind = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
             let sock = UdpSocket::bind(bind).await?;
             crate::egress::bind(&sock, remote)?;
+            crate::egress::tune_udp(&sock);
             sock.connect(remote).await?;
 
             let mut buf = vec![0u8; 65_535];
@@ -222,6 +225,49 @@ pub async fn run_udp_session(
             let uuid = Uuid::parse_str(uuid_str.trim())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VLESS uuid: {e}")))?;
             let transport = Transport::from_proxy(cfg)?;
+            let flow = cfg.flow.as_deref().map(str::trim).unwrap_or_default();
+            if (flow.eq_ignore_ascii_case(vision::FLOW)
+                || flow.eq_ignore_ascii_case("xtls-rprx-vision-udp443"))
+                && matches!(transport, Transport::Tcp)
+                && cfg
+                    .reality_opts
+                    .as_ref()
+                    .and_then(|r| r.public_key.as_deref())
+                    .is_some()
+            {
+                // Persistent XUDP session over Vision Mux (zero per-packet handshakes for games!).
+                let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
+                let stream = vless::connect_vision_mux(Box::new(tcp), cfg, uuid).await?;
+                let (mut reader, mut writer) = tokio::io::split(stream);
+                let mut sent_first = false;
+                let idle = tokio::time::sleep(UDP_SESSION_IDLE);
+                tokio::pin!(idle);
+                loop {
+                    tokio::select! {
+                        _ = &mut idle => break,
+                        pkt = rx.recv() => {
+                            let Some(payload) = pkt else { break };
+                            let frame = if !sent_first {
+                                sent_first = true;
+                                encode_xudp_request(&target, &payload)?
+                            } else {
+                                encode_xudp_keep(&payload)?
+                            };
+                            if !matches!(timeout(Duration::from_secs(4), writer.write_all(&frame)).await, Ok(Ok(()))) {
+                                break;
+                            }
+                            let _ = writer.flush().await;
+                            idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                        }
+                        res = read_xudp_reply(&mut reader) => {
+                            let Ok(reply) = res else { break };
+                            idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                            if !on_reply(&reply) { break; }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let alpn = transport.alpn(&cfg.alpn)?;
             let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
             let mut base: BoxStream = Box::new(tcp);
@@ -881,6 +927,21 @@ fn encode_xudp_request(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
     vless::encode_target(&mut frame, target)?;
     let metadata_len = (frame.len() - 2) as u16;
     frame[..2].copy_from_slice(&metadata_len.to_be_bytes());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+fn encode_xudp_keep(payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XUDP payload exceeds 65535 bytes",
+        )
+    })?;
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    // metadata_len = 4, session_id = 0, status = Keep (2), options = Data (1)
+    frame.extend_from_slice(&[0, 4, 0, 0, 2, 1]);
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(payload);
     Ok(frame)

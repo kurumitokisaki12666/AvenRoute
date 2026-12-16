@@ -188,14 +188,52 @@ pub use win::{active, bind, enable, resolve};
 pub fn bind<T>(_: &T, _: SocketAddr) -> io::Result<()> {
     Ok(())
 }
+#[cfg(unix)]
+fn set_udp_buffers_raw(fd: std::os::fd::RawFd) {
+    let size: libc::c_int = 4 * 1024 * 1024;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+pub fn tune_udp(socket: &tokio::net::UdpSocket) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        set_udp_buffers_raw(socket.as_raw_fd());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+    }
+}
+
 pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     let s = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
+    let _ = s.set_nodelay(true);
+    let _ = s.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = s.set_send_buffer_size(2 * 1024 * 1024);
     bind(&s, addr)?;
-    s.connect(addr).await
+    let stream = s.connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 pub async fn any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     let mut last = io::ErrorKind::NotFound.into();
@@ -210,6 +248,11 @@ pub async fn any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
 pub fn quic(local: SocketAddr, remote: SocketAddr) -> io::Result<quinn::Endpoint> {
     let socket = std::net::UdpSocket::bind(local)?;
     bind(&socket, remote)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        set_udp_buffers_raw(socket.as_raw_fd());
+    }
     socket.set_nonblocking(true)?;
     quinn::Endpoint::new(
         Default::default(),

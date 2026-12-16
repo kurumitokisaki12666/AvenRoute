@@ -722,9 +722,24 @@ async fn run_data_plane(
     use tokio::sync::Semaphore;
     use tokio::time::{Instant, sleep, timeout};
 
-    let udp_slots = Arc::new(Semaphore::new(512));
+    let udp_slots = Arc::new(Semaphore::new(2048));
     let direct_flows = udp_flow::FlowPool::default();
     let proxy_flows = udp_flow::ProxyFlowPool::default();
+    enum CachedUdpRoute {
+        Direct {
+            generation: usize,
+            peer: SocketAddr,
+            tx: tokio::sync::mpsc::Sender<udp_flow::DirectOutbound>,
+            leaf: String,
+        },
+        Proxy {
+            generation: usize,
+            tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+            leaf: String,
+        },
+    }
+    let udp_cache: Arc<std::sync::Mutex<std::collections::HashMap<(SocketAddr, SocketAddr), CachedUdpRoute>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::with_capacity(256)));
     let mut timer = Box::pin(sleep(Duration::ZERO));
     while let Some(packet) = tokio::select! {
         packet = poll_fn(&mut receive) => packet?,
@@ -802,20 +817,71 @@ async fn run_data_plane(
         let Some(datagram) = parse_udp_datagram(&packet) else {
             continue;
         };
-        let Ok(permit) = Arc::clone(&udp_slots).try_acquire_owned() else {
-            continue;
-        };
         let hijack = hijack_dns(&cfg.dns_hijack, false, datagram.destination);
-        let router = Arc::clone(&router);
-        let tracker = Arc::clone(&tracker);
-        let send = send.clone();
-        let direct_flows = direct_flows.clone();
-        let proxy_flows = proxy_flows.clone();
         let UdpDatagram {
             source,
             destination,
             payload,
         } = datagram;
+        // Fast-path: synchronous FIFO dispatch for established game/UDP flows
+        // (zero tokio::spawn, zero rule re-evaluation, zero packet reordering).
+        if !hijack {
+            let current_gen = router
+                .read()
+                .map(|r| Arc::as_ptr(&*r) as usize)
+                .unwrap_or(0);
+            let fast_sent = if let Ok(mut cache) = udp_cache.lock() {
+                if let Some(entry) = cache.get(&(source, destination)) {
+                    match entry {
+                        CachedUdpRoute::Direct {
+                            generation,
+                            peer,
+                            tx,
+                            leaf,
+                        } if *generation == current_gen && !tx.is_closed() => {
+                            let data = &packet[payload.clone()];
+                            let _ = tx.try_send(udp_flow::DirectOutbound {
+                                peer: *peer,
+                                destination,
+                                payload: data.to_vec(),
+                            });
+                            tracker.add_policy_traffic(leaf, data.len() as u64, 0);
+                            true
+                        }
+                        CachedUdpRoute::Proxy {
+                            generation,
+                            tx,
+                            leaf,
+                        } if *generation == current_gen && !tx.is_closed() => {
+                            let data = &packet[payload.clone()];
+                            let _ = tx.try_send(data.to_vec());
+                            tracker.add_policy_traffic(leaf, data.len() as u64, 0);
+                            true
+                        }
+                        _ => {
+                            cache.remove(&(source, destination));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if fast_sent {
+                continue;
+            }
+        }
+        let Ok(permit) = Arc::clone(&udp_slots).try_acquire_owned() else {
+            continue;
+        };
+        let router = Arc::clone(&router);
+        let tracker = Arc::clone(&tracker);
+        let send = send.clone();
+        let direct_flows = direct_flows.clone();
+        let proxy_flows = proxy_flows.clone();
+        let udp_cache = Arc::clone(&udp_cache);
         tokio::spawn(async move {
             let _permit = permit;
             let payload = &packet[payload];
@@ -829,6 +895,7 @@ async fn run_data_plane(
             }
             let shared_router = router;
             let router = shared_router.read().unwrap().clone();
+            let generation = Arc::as_ptr(&router) as usize;
             let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else {
                 return;
             };
@@ -840,11 +907,11 @@ async fn run_data_plane(
                     source,
                     destination,
                     outbound: leaf_name.clone(),
-                    generation: Arc::as_ptr(&router) as usize,
+                    generation,
                 };
                 let flow_leaf = leaf_name.clone();
                 let dns = Arc::clone(router.outbounds().dns());
-                proxy_flows.send(key, proxy_cfg, effective, dns, payload, move |reply| {
+                if let Some(tx) = proxy_flows.send(key, proxy_cfg, effective, dns, payload, move |reply| {
                     if !shared_router
                         .read()
                         .is_ok_and(|current| Arc::ptr_eq(&current, &router))
@@ -856,7 +923,23 @@ async fn run_data_plane(
                         send(raw);
                     }
                     true
-                });
+                }) && let Ok(mut cache) = udp_cache.lock()
+                {
+                    if cache.len() >= 4096 {
+                        cache.retain(|_, v| match v {
+                            CachedUdpRoute::Direct { tx, .. } => !tx.is_closed(),
+                            CachedUdpRoute::Proxy { tx, .. } => !tx.is_closed(),
+                        });
+                    }
+                    cache.insert(
+                        (source, destination),
+                        CachedUdpRoute::Proxy {
+                            generation,
+                            tx,
+                            leaf: leaf_name,
+                        },
+                    );
+                }
                 return;
             }
             let reply = match router
@@ -883,10 +966,10 @@ async fn run_data_plane(
                         source,
                         destination,
                         peer,
-                        generation: Arc::as_ptr(&router) as usize,
+                        generation,
                     };
                     let flow_leaf = leaf_name.clone();
-                    direct_flows.send(key, payload, move |reply| {
+                    if let Some(tx) = direct_flows.send(key, payload, move |reply_src, reply| {
                         if !shared_router
                             .read()
                             .is_ok_and(|current| Arc::ptr_eq(&current, &router))
@@ -894,11 +977,28 @@ async fn run_data_plane(
                             return false;
                         }
                         tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
-                        if let Some(raw) = udp_reply(destination, source, reply, mtu) {
+                        if let Some(raw) = udp_reply(reply_src, source, reply, mtu) {
                             send(raw);
                         }
                         true
-                    });
+                    }) && let Ok(mut cache) = udp_cache.lock()
+                    {
+                        if cache.len() >= 4096 {
+                            cache.retain(|_, v| match v {
+                                CachedUdpRoute::Direct { tx, .. } => !tx.is_closed(),
+                                CachedUdpRoute::Proxy { tx, .. } => !tx.is_closed(),
+                            });
+                        }
+                        cache.insert(
+                            (source, destination),
+                            CachedUdpRoute::Direct {
+                                generation,
+                                peer,
+                                tx,
+                                leaf: leaf_name,
+                            },
+                        );
+                    }
                     return;
                 }
                 Err(_) => return,

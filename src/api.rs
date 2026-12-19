@@ -222,7 +222,21 @@ async fn handle_client(
                 .is_some_and(|v| v.trim() == expected);
             let query_ok = extract_query_param(&full_path, "token").is_some_and(|t| t == *secret);
             if !header_ok && !query_ok {
-                return write_json(&mut stream, 401, &json!({ "message": "Unauthorized" })).await;
+                write_json(&mut stream, 401, &json!({ "message": "Unauthorized" })).await?;
+                // Winsock can reset a socket closed with unread input. Send the
+                // denial immediately (even for Expect: 100-continue), then discard
+                // at most the already bounded body. Never parse or dispatch it.
+                if total < hend + content_len {
+                    stream.shutdown().await?;
+                    let until = deadline.min(Instant::now() + Duration::from_millis(250));
+                    while total < hend + content_len {
+                        match read_before(&mut stream, &mut buf[total..hend + content_len], until).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total += n,
+                        }
+                    }
+                }
+                return Ok(());
             }
         }
 
@@ -1030,6 +1044,25 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         (client, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn unauthorized_split_body_gets_complete_denial_before_drain() {
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().secret = Some("local-test".into());
+        let (mut client, server) = client_pair().await;
+        client.write_all(b"PATCH /tun/windows HTTP/1.1\r\nContent-Length: 2\r\n\r\n").await.unwrap();
+        let worker = tokio::spawn(handle_client(
+            server, state, Arc::new(Semaphore::new(1)), API_READ_TIMEOUT,
+        ));
+        let mut response = String::new();
+        timeout(Duration::from_secs(2), client.read_to_string(&mut response))
+            .await.unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(response.ends_with(r#"{"message":"Unauthorized"}"#));
+        assert!(!worker.is_finished(), "must drain the outstanding request bytes");
+        client.write_all(b"{}").await.unwrap();
+        timeout(Duration::from_secs(1), worker).await.unwrap().unwrap().unwrap();
     }
 
     async fn controller_request(request: &str, state: Arc<ApiState>, slot: Arc<Semaphore>) -> String {

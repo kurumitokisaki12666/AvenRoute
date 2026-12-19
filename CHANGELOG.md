@@ -2,6 +2,7 @@
 
 ## 0.3.5+win.063 (bundled with Kazenlo 0.6.3)
 
+- Finish the controller's 401 response reliably when a request body arrives after its headers.
 - Wait for both Windows source addresses to leave the tentative state before adding capture routes and reporting readiness.
 - Avoid IPv4 ranges already in use by another interface and only configure adapter DNS when DNS hijacking is requested.
 

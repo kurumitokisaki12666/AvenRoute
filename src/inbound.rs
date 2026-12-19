@@ -995,6 +995,13 @@ async fn handle_http(
                         return Err(error);
                     }
                 };
+            if client.get_ref().peer_addr()?.ip().to_canonical().is_loopback()
+                && outbound_name.eq_ignore_ascii_case("DIRECT")
+                && let Some(endpoint)=tracker.rewrite.local_tls(&target.authority())
+            {
+                reply_http(client, 200).await?;
+                return timeout(Duration::from_secs(60),endpoint.serve(client,upstream,&target,&tracker.rewrite)).await?;
+            }
             reply_http(client, 200).await?;
 
             tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await

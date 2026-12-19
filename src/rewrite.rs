@@ -121,6 +121,7 @@ pub enum RewriteAction {
 
 #[derive(Default)]
 struct Compiled {
+    tls: Option<crate::local_tls::Endpoint>,
     config: RewriteConfig,
     patterns: Vec<regex::Regex>,
     programs: Vec<crate::hooks::Program>,
@@ -145,7 +146,15 @@ impl RewriteEngine {
 
     // Compile the complete candidate before replacing the previous policy.
     pub fn update(&self, next: RewriteConfig) -> bool {
-        if next.mitm.enabled
+        let tls = if next.mitm.enabled {
+            let Some(endpoint) = crate::local_tls::Endpoint::load(&next.mitm) else {
+                return false;
+            };
+            Some(endpoint)
+        } else {
+            None
+        };
+        if next.mitm.skip_server_cert_verify
             || next.map_locals.iter().any(|r| {
                 !(200..=599).contains(&r.status)
                     || http::HeaderValue::from_str(&r.content_type).is_err()
@@ -206,11 +215,19 @@ impl RewriteEngine {
             return false;
         };
         *guard = Compiled {
+            tls,
             config: next,
             programs,
             patterns,
         };
         true
+    }
+    pub fn local_tls(&self, authority: &str) -> Option<crate::local_tls::Endpoint> {
+        let guard = self.cfg.read().ok()?;
+        if !guard.config.enabled || !guard.config.mitm.hostnames.iter().any(|x| x == authority) {
+            return None;
+        }
+        guard.tls.clone()
     }
     pub fn evaluate_http(&self, url: &str, head: &mut Vec<u8>) -> RewriteAction {
         let Ok(guard) = self.cfg.read() else {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.9+win.068
+
+- Add opt-in local HTTP/1.1 TLS debugging with owned certificates and verified loopback origins. No global trust changes.
+- Windows x64 full builds support bounded QuickJS method/status hooks returning X- headers. Existing header commands remain available.
+
 ## 0.3.6+win.064
 
 - Merge routing failure handling, UDP policy invalidation, transactional reloads, URL-safe timeout diagnostics, REALITY and persistent XUDP fixes with Windows runtime TUN handoff.

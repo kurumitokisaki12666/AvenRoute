@@ -1,4 +1,4 @@
-//! Bounded HTTP header hooks. No eval, I/O, loops, or access to host objects.
+//! Bounded HTTP header hooks. Scripts receive only the HTTP method or status, without host bindings.
 use crate::rewrite::{RewriteAction, RewriteConfig};
 use std::{
     io,
@@ -93,17 +93,26 @@ pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
             .build()
             .ok()?;
         let mut ops = vec![];
-        for l in item
-            .script
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//"))
-        {
-            count += 1;
-            if count > 128 {
-                return None;
+        if let Some(source) = item.script.trim().strip_prefix("js:") {
+            javascript(source, None, response)?;
+            ops.push(Op {
+                condition: None,
+                name: String::new(),
+                value: Some(source.into()),
+            });
+        } else {
+            for l in item
+                .script
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            {
+                count += 1;
+                if count > 128 {
+                    return None;
+                }
+                ops.push(Op::parse(l, response)?);
             }
-            ops.push(Op::parse(l, response)?);
         }
         if ops.is_empty() {
             return None;
@@ -156,6 +165,19 @@ fn apply(head: &mut Vec<u8>, ops: &[Op], response: bool) -> bool {
         .unwrap_or("")
         .to_owned();
     for op in ops {
+        if op.name.is_empty() {
+            let Some(changes) = javascript(
+                op.value.as_deref().unwrap_or_default(),
+                Some(&token),
+                response,
+            ) else {
+                return false;
+            };
+            if !apply(head, &changes, response) {
+                return false;
+            }
+            continue;
+        }
         if op.condition.as_ref().is_some_and(|s| *s != token) {
             continue;
         }
@@ -341,4 +363,104 @@ mod tests {
             b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: b\r\n\r\n\xff\x00"
         );
     }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn javascript(_: &str, _: Option<&str>, _: bool) -> Option<Vec<Op>> {
+    None
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn javascript(source: &str, token: Option<&str>, response: bool) -> Option<Vec<Op>> {
+    use rquickjs::{Context, Function, Runtime};
+    use std::time::{Duration, Instant};
+    static LIMITER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _lease = LIMITER.try_acquire().ok()?;
+    if source.trim().is_empty() {
+        return None;
+    }
+    let rt = Runtime::new().ok()?;
+    rt.set_memory_limit(2 * 1024 * 1024);
+    rt.set_max_stack_size(128 * 1024);
+    let deadline = Instant::now() + Duration::from_millis(30);
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let context = Context::full(&rt).ok()?;
+    let json = context.with(|ctx| {
+        let invoke: Function = ctx
+            .eval(
+                r#"(function(source,run,method,status){
+            const f=new Function("method","status",'"use strict";\n'+source);
+            if(!run)return "{}";
+            const encode=JSON.stringify, proto=Object.getPrototypeOf, base=Object.prototype;
+            const out=f(method,status);
+            if(out===undefined)return "{}";
+            if(!out||typeof out!=="object"||proto(out)!==base)throw Error();
+            return encode(out);
+        })"#,
+            )
+            .ok()?;
+        let method = if response {
+            ""
+        } else {
+            token.unwrap_or_default()
+        };
+        let status = if response {
+            token
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        invoke
+            .call::<_, String>((source, token.is_some(), method, status))
+            .ok()
+    })?;
+    if json.len() > 8192 {
+        return None;
+    }
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json).ok()?;
+    if map.len() > 16 {
+        return None;
+    }
+    map.into_iter()
+        .map(|(name, v)| {
+            if !name.to_ascii_lowercase().starts_with("x-") || !allowed(&name) {
+                return None;
+            }
+            let value = if v.is_null() {
+                None
+            } else {
+                let text = v.as_str()?;
+                http::HeaderValue::from_str(text).ok()?;
+                Some(text.into())
+            };
+            Some(Op {
+                condition: None,
+                name,
+                value,
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[test]
+fn js_limits_and_isolation() {
+    let run = |s| javascript(s, Some("GET"), false);
+    for bad in [
+        "while(true){}",
+        "return {'Host':'a'}",
+        "return {'X-A':'a\\r\\nb'}",
+        "return process.env",
+        "return {",
+        "return { 'X-Test': 'a'.repeat(9000000) }",
+    ] {
+        assert!(run(bad).is_none());
+    }
+    assert_eq!(
+        run("return {'X-A':method.toLowerCase()}").unwrap()[0]
+            .value
+            .as_deref(),
+        Some("get")
+    );
 }

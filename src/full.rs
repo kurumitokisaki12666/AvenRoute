@@ -9,6 +9,7 @@ mod outbound;
 mod provider;
 mod rewrite;
 mod hooks;
+mod local_tls;
 mod route;
 mod tun;
 

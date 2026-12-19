@@ -1,6 +1,6 @@
 [package]
 name = "avenroute"
-version = "0.3.8+win.066"
+version = "0.3.9+win.068"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
 license = "GPL-3.0-only"
@@ -16,9 +16,12 @@ required-features = ["full"]
 [features]
 default = ["full"]
 openwrt = ["blake3/pure"]
-full = ["dep:ml-kem", "dep:windows-sys", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
+full = ["dep:rquickjs", "dep:ml-kem", "dep:windows-sys", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
 # Keep the native build toolchain optional for the default rustls build.
 chrome-tls = ["full", "dep:brotli-decompressor", "dep:rama-boring", "dep:rama-boring-tokio", "dep:webpki-root-certs"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+rquickjs = { version = "0.15", optional = true }
 
 [dependencies]
 ml-kem = { version = "0.3.8", optional = true, features = ["getrandom", "zeroize"] }

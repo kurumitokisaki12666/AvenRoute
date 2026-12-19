@@ -54,6 +54,8 @@ pub struct ScriptHookRule {
     pub hook_type: String,
     #[serde(default)]
     pub interval_seconds: u32,
+    #[serde(default, alias = "schedule")]
+    pub cron: Option<String>,
     pub pattern: String,
     #[serde(default)]
     pub script: String,
@@ -134,22 +136,25 @@ struct Job {
     source: String,
     pattern: regex::Regex,
     period: std::time::Duration,
+    cron: Option<crate::schedule::Cron>,
     state: std::sync::Mutex<JobState>,
 }
 struct JobState {
     next: std::time::Instant,
+    last_minute: Option<i64>,
     runs: u64,
     errors: u64,
     headers: Vec<crate::hooks::Op>,
 }
+#[derive(Clone)]
 pub struct RewriteEngine {
-    cfg: RwLock<Compiled>,
+    cfg: std::sync::Arc<RwLock<Compiled>>,
 }
 
 impl RewriteEngine {
     pub fn new() -> Self {
         Self {
-            cfg: RwLock::default(),
+            cfg: Default::default(),
         }
     }
     pub fn tick(&self) {
@@ -162,10 +167,19 @@ impl RewriteEngine {
                 continue;
             };
             let now = std::time::Instant::now();
-            if state.next > now {
-                continue;
+            if let Some(cron) = &job.cron {
+                let wall = time::OffsetDateTime::now_utc();
+                let minute = wall.unix_timestamp().div_euclid(60);
+                if state.last_minute.is_some_and(|m| m >= minute) || !cron.matches(wall) {
+                    continue;
+                }
+                state.last_minute = Some(minute);
+            } else {
+                if state.next > now {
+                    continue;
+                }
+                state.next = now + job.period;
             }
-            state.next = now + job.period;
             drop(state);
             let result = crate::hooks::javascript(&job.source, Some("TIMER"), false);
             if let Ok(mut s) = job.state.lock() {
@@ -205,8 +219,17 @@ impl RewriteEngine {
             .iter()
             .filter(|r| r.enabled && r.hook_type == "cron")
         {
+            let cron = match &rule.cron {
+                Some(expr) if rule.interval_seconds == 0 => {
+                    let Some(schedule) = crate::schedule::Cron::parse(expr) else {
+                        return false;
+                    };
+                    Some(schedule)
+                }
+                None if (1..=86400).contains(&rule.interval_seconds) => None,
+                _ => return false,
+            };
             if jobs.len() >= 8
-                || !(1..=86400).contains(&rule.interval_seconds)
                 || rule.script.len() > 8192
                 || rule.pattern.is_empty()
                 || rule.pattern.len() > 2048
@@ -230,9 +253,11 @@ impl RewriteEngine {
                 id: rule.id.clone(),
                 source: source.into(),
                 pattern,
+                cron,
                 period: std::time::Duration::from_secs(rule.interval_seconds.into()),
                 state: std::sync::Mutex::new(JobState {
                     next: std::time::Instant::now(),
+                    last_minute: None,
                     runs: 0,
                     errors: 0,
                     headers: vec![],

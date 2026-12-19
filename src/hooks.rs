@@ -35,6 +35,14 @@ fn allowed(name: &str) -> bool {
         )
 }
 impl Op {
+    #[cfg(test)]
+    pub fn fixture() -> Self {
+        Self {
+            condition: None,
+            name: ":response-body".into(),
+            value: Some("return body".into()),
+        }
+    }
     fn parse(line: &str, response: bool) -> Option<Self> {
         let (condition, line) = if let Some(t) = line.strip_prefix("if ") {
             let (check, cmd) = t.split_once(' ')?;
@@ -82,7 +90,7 @@ pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
         let response = match item.hook_type.as_str() {
             "http-request" => false,
             "http-response" => true,
-            "request-body" | "response-body" => true,
+            "request-body" | "response-body" | "request-stream" | "response-stream" => true,
             _ => return None,
         };
         if item.pattern.trim().is_empty()
@@ -102,7 +110,7 @@ pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
             javascript(source, None, response)?;
             ops.push(Op {
                 condition: None,
-                name: if item.hook_type.ends_with("-body") {
+                name: if item.hook_type.ends_with("-body") || item.hook_type.ends_with("-stream") {
                     format!(":{}", item.hook_type)
                 } else {
                     String::new()
@@ -110,7 +118,7 @@ pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
                 value: Some(source.into()),
             });
         } else {
-            if item.hook_type.ends_with("-body") {
+            if item.hook_type.ends_with("-body") || item.hook_type.ends_with("-stream") {
                 return None;
             }
             for l in item
@@ -400,9 +408,13 @@ fn execute(
         return None;
     }
     let rt = Runtime::new().ok()?;
-    rt.set_memory_limit(2 * 1024 * 1024);
+    rt.set_memory_limit(if body.is_some() {
+        12 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    });
     rt.set_max_stack_size(128 * 1024);
-    let deadline = Instant::now() + Duration::from_millis(30);
+    let deadline = Instant::now() + Duration::from_millis(if body.is_some() { 120 } else { 30 });
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context = Context::full(&rt).ok()?;
     let json = context.with(|ctx| {
@@ -439,6 +451,25 @@ fn execute(
     Some(json)
 }
 
+pub fn mode(ops: &[Op], response: bool) -> Option<bool> {
+    let stream = if response {
+        ":response-stream"
+    } else {
+        ":request-stream"
+    };
+    let whole = if response {
+        ":response-body"
+    } else {
+        ":request-body"
+    };
+    if ops.iter().any(|o| o.name == stream) {
+        Some(true)
+    } else if ops.iter().any(|o| o.name == whole) {
+        Some(false)
+    } else {
+        None
+    }
+}
 pub fn has_body(ops: &[Op]) -> bool {
     ops.iter().any(|o| o.name.starts_with(':'))
 }
@@ -455,9 +486,14 @@ pub fn body(ops: &[Op], response: bool, token: &str, mut text: String) -> Option
     } else {
         ":request-body"
     };
-    for op in ops.iter().filter(|o| o.name == kind) {
+    let stream = if response {
+        ":response-stream"
+    } else {
+        ":request-stream"
+    };
+    for op in ops.iter().filter(|o| o.name == kind || o.name == stream) {
         text = execute(op.value.as_deref()?, Some(token), response, Some(&text))?;
-        if text.len() > 65536 {
+        if text.len() > crate::payload::MAX_TEXT {
             return None;
         }
     }

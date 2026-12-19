@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1+win.070
+
+- Negotiate HTTP/2 for owned debug origins, transform bounded gzip, deflate and Brotli bodies, stream lines with backpressure, and support five-field UTC cron alongside interval jobs.
+
 ## 0.4.0+win.069
 
 - Add certificate-matched debug origins, bounded HTTP text body hooks and periodic header jobs with run counters. Support an authenticated loopback controller alongside native desktop TOML listeners.

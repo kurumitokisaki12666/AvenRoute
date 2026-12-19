@@ -1000,7 +1000,11 @@ async fn handle_http(
                 && let Some(endpoint)=tracker.rewrite.local_tls(&target.authority())
             {
                 reply_http(client, 200).await?;
-                return timeout(Duration::from_secs(60),endpoint.serve(client,upstream,&target,&tracker.rewrite)).await?;
+                let (tx,rx)=tokio::sync::watch::channel(tokio::time::Instant::now());
+                return tokio::select!{
+                    result=endpoint.serve(crate::payload::Activity(client,tx),upstream,&target,&tracker.rewrite)=>result,
+                    timeout=crate::payload::idle(rx)=>timeout,
+                };
             }
             reply_http(client, 200).await?;
 
@@ -1045,7 +1049,12 @@ async fn handle_http(
                 if !client.get_ref().peer_addr()?.ip().to_canonical().is_loopback() || !target.ip().is_some_and(|ip|ip.is_loopback()) || !outbound_name.eq_ignore_ascii_case("DIRECT") {
                     return reply_http(client,403).await;
                 }
-                return timeout(Duration::from_secs(60),crate::payload::exchange(client,upstream,rewritten_head,hooks)).await?;
+                let (tx,rx)=tokio::sync::watch::channel(tokio::time::Instant::now());
+                let mut client=crate::payload::Activity(client,tx);
+                return tokio::select!{
+                    result=crate::payload::exchange(&mut client,upstream,rewritten_head,hooks)=>result,
+                    timeout=crate::payload::idle(rx)=>timeout,
+                };
             }
             upstream.write_all(&rewritten_head).await?;
             if !hooks.is_empty() {

@@ -11,6 +11,7 @@ mod rewrite;
 mod hooks;
 mod local_tls;
 mod payload;
+mod schedule;
 mod route;
 mod tun;
 

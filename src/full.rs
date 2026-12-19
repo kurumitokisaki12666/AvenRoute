@@ -234,6 +234,13 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     } else {
         Vec::new()
     };
+    // Only the local authenticated desktop controller can opt into live TUN.
+    #[cfg(windows)]
+    let runtime = (!check_only && cfg.external_controller.is_some_and(|a| a.ip().is_loopback())
+        && cfg.secret.as_ref().is_some_and(|s| !s.trim().is_empty())
+        && env::var("AVENROUTE_RUNTIME_TUN").as_deref() == Ok("1")
+        && env::var_os("AVENROUTE_TUN_ENABLE").is_none())
+        .then(|| tun::runtime::Switch::new(tun::runtime::Plan::new(&cfg, &providers), tun_enabled));
     // A check still loads providers and compiles the complete routing policy.
     async fn bind_tcp(addr: Option<std::net::SocketAddr>, check: bool) -> io::Result<Option<TcpListener>> {
         match addr {
@@ -477,13 +484,15 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         addr(&redir_listener)?, addr(&api_listener)?, dns_listener.as_ref().map(DnsListener::local_addr).transpose()?];
     let mut servers = JoinSet::new();
     #[cfg(windows)]
-    if let Some(tun) = prepared_tun {
-        servers.spawn(tun.serve(
-            cfg.tun.clone(),
-            Arc::clone(&shared_router),
-            Arc::clone(&tracker),
-        ));
-    }
+    let runtime_tun = if let Some((switch, rx)) = runtime {
+        servers.spawn(switch.clone().run(rx, prepared_tun, shared_router.clone(), tracker.clone()));
+        Some(switch)
+    } else {
+        if let Some(tun) = prepared_tun {
+            servers.spawn(tun.serve(cfg.tun.clone(), shared_router.clone(), tracker.clone(), None));
+        }
+        None
+    };
     #[cfg(not(windows))]
     if cfg.tun.enable {
         servers.spawn(tun::start_tun(
@@ -540,6 +549,8 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
             source_format: RwLock::new(cfg.source_format),
             warnings: RwLock::new(all_warnings),
             listeners,
+            #[cfg(windows)]
+            runtime_tun,
             active_tun: tun_enabled.then_some(cfg.tun),
             tun_task: std::sync::Mutex::new(None),
             tun_active: std::sync::atomic::AtomicBool::new(false),

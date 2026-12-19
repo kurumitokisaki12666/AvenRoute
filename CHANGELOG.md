@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5-rc.1 (Windows candidate)
+
+- Add a session-scoped Windows TUN switch. The desktop sets AVENROUTE_RUNTIME_TUN=1 with a loopback controller and nonempty secret. GET /configs advertises windows-tun-switch. PATCH /tun/windows accepts an enabled boolean and shares reload admission. Explicit AVENROUTE_TUN_ENABLE overrides disable the runtime switch.
+- Validate live capture against refreshed policy, select current egress interfaces before adding routes and release binding on disable. Listener sockets and policy remain resident.
+- Accept bracketed IPv6 server fields from older imports. Reject incompatible Windows Fake-IP range reloads instead of returning success with the old range.
+
 ## 0.3.4
 
 - Wire `ConnectionTracker` into Windows and Linux TUN TCP/UDP forwarding so

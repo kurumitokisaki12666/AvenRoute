@@ -200,13 +200,24 @@ pub struct RealityOpts {
     pub short_id: Option<String>,
 }
 
+fn proxy_server<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let host = String::deserialize(deserializer)?;
+    // YAML has a separate port. Older link importers wrote URI brackets here.
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string())
+            .map_err(serde::de::Error::custom);
+    }
+    Ok(host)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProxyConfig {
     pub name: String,
     #[serde(rename = "type")]
     pub proxy_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "proxy_server")]
     pub server: String,
     #[serde(default, deserialize_with = "deserialize_u16_flex")]
     pub port: u16,
@@ -1504,6 +1515,13 @@ rules:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bracketed_ipv6_proxy_hosts_are_normalized() {
+        let proxy: super::ProxyConfig = serde_yaml::from_str(
+            "{name: v6, type: socks5, server: '[2001:db8::1]', port: 1080}").unwrap();
+        assert_eq!(proxy.server, "2001:db8::1");
+    }
+
     #[test]
     fn geodata_aliases_and_unknown_fields(){
         for yaml in ["dns: {geosite-path: explicit.dat}","dns: {geodata-path: explicit.dat}","geodata-path: explicit.dat"]{

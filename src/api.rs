@@ -39,6 +39,8 @@ pub struct ApiState {
     pub warnings: RwLock<Vec<String>>,
     pub blocked_local_ports: Vec<u16>,
     pub listeners: [Option<SocketAddr>; 6],
+    #[cfg(windows)]
+    pub runtime_tun: Option<Arc<crate::tun::runtime::Switch>>,
     pub active_tun: Option<crate::config::TunConfig>,
     pub tun_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     pub tun_active: std::sync::atomic::AtomicBool,
@@ -46,6 +48,19 @@ pub struct ApiState {
 }
 
 impl ApiState {
+    fn current_tun(&self) -> Option<crate::config::TunConfig> {
+        #[cfg(windows)]
+        if let Some(switch) = &self.runtime_tun { return switch.current(); }
+        self.active_tun.clone()
+    }
+
+    fn can_switch_tun(&self) -> bool {
+        #[cfg(windows)]
+        { self.runtime_tun.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn warn_restart_changes(&self, cfg: &mut AppConfig) -> io::Result<()> {
         // The listeners own immutable credentials. A 204 here could leave a
         // previously anonymous listener running after an apparent auth change.
@@ -66,10 +81,11 @@ impl ApiState {
             cfg.warnings.push(format!("{label} change requires a restart (running {}, requested {})",
                 show(running), show(wanted)));
         }
-        if cfg.tun.enable != self.active_tun.is_some() {
+        let live = self.current_tun();
+        if cfg.tun.enable != live.is_some() {
             cfg.warnings.push("tun.enable is ignored on reload; restart required".into());
         }
-        if let Some(active) = &self.active_tun
+        if let Some(active) = &live
             && (active.route_addresses != cfg.tun.route_addresses || active.auto_route != cfg.tun.auto_route) {
             cfg.warnings.push("tun.route-address or auto-route changed; restart required".into());
         }
@@ -254,7 +270,25 @@ async fn handle_client(
                 )
                 .await
             }
+            #[cfg(windows)]
+            ("PATCH", "/tun/windows") => {
+                let Some(switch) = &state.runtime_tun else {
+                    return write_json(&mut stream, 403, &json!({"message":"live TUN is disabled"})).await;
+                };
+                let Some(enabled) = serde_json::from_slice::<Value>(body).ok()
+                    .and_then(|v| v.get("enabled")?.as_bool()) else {
+                    return write_json(&mut stream, 400, &json!({"message":"expected enabled boolean"})).await;
+                };
+                let Ok(_permit) = reload_slot.try_acquire_owned() else {
+                    return write_json(&mut stream, 503, &json!({"message":"configuration busy"})).await;
+                };
+                match switch.set(enabled).await {
+                    Ok(()) => write_json(&mut stream, 200, &json!({"enabled":switch.current().is_some()})).await,
+                    Err(e) => write_json(&mut stream, 400, &json!({"message":e.to_string()})).await,
+                }
+            }
             ("GET", "/configs") => {
+                let live = state.current_tun();
                 let router = state.current_router();
                 let fmt = state.source_format.read().map(|s| s.clone()).unwrap_or_default();
                 let warns = state.warnings.read().map(|w| w.clone()).unwrap_or_default();
@@ -267,14 +301,15 @@ async fn handle_client(
                         "mixed-port": state.mixed_port,
                         "allow-lan": state.allow_lan,
                         "compatible-reload": true,
+                        "windows-tun-switch": state.can_switch_tun(),
                         "mode": router.mode().as_str(),
                         "source-format": fmt,
                         "strict-routing": router.strict_routing(),
                         "warnings": warns,
                         "tun": {
-                            "enabled": state.active_tun.is_some()
+                            "enabled": live.is_some()
                                 || state.tun_active.load(std::sync::atomic::Ordering::Relaxed),
-                            "route-address": state.active_tun.as_ref()
+                            "route-address": live.as_ref()
                                 .filter(|tun| tun.auto_route)
                                 .map(|tun| tun.route_addresses.as_slice()).unwrap_or_default(),
                         },
@@ -323,7 +358,11 @@ async fn handle_client(
                 .await;
                 let reply = match result {
                     _ if Instant::now() >= deadline => (504, Some("config reload timed out".to_owned())),
-                    Ok(Ok(PendingPolicy { router, format: fmt, warnings: mut warns, caches })) => {
+                    Ok(Ok(PendingPolicy { #[cfg(windows)] plan, router, format: fmt, warnings: mut warns, caches })) => {
+                        #[cfg(windows)]
+                        if let (Some(switch), Some(plan)) = (&state.runtime_tun, plan) {
+                            switch.update(plan);
+                        }
                         // No cache writes from a timed-out parse can become visible.
                         // Publish only after the router swap, under the reload permit.
                         *state.router.write().map_err(|_| io::Error::other("router unavailable"))? = router;
@@ -564,6 +603,8 @@ async fn handle_client(
 }
 
 struct PendingPolicy {
+    #[cfg(windows)]
+    plan: Option<crate::tun::runtime::Plan>,
     router: Arc<Router>,
     format: String,
     warnings: Vec<String>,
@@ -589,7 +630,7 @@ async fn reload_router_from_path(
     if compatible_only && (cfg.secret != state.secret
         || cfg.authentication.as_slice() != state.authentication.as_ref()
         || cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
-        || state.active_tun.as_ref().is_some_and(|active| *active != cfg.tun)) {
+        || state.current_tun().as_ref().is_some_and(|active| *active != cfg.tun)) {
         return Err(restart());
     }
     let before = cfg.warnings.len();
@@ -601,7 +642,9 @@ async fn reload_router_from_path(
         cfg.warnings.push("strict-routing downgraded true -> false".into());
     }
     if let Err(err) = current.outbounds().dns().validate_reload(&cfg.dns) {
-        if compatible_only {
+        // A Windows desktop session must explicitly restart for a new pool.
+        // A 204 with the old range would make saved and active policy diverge.
+        if compatible_only || cfg!(windows) {
             return Err(err);
         }
         // In hot-reload mode (e.g. Android resident core switching between
@@ -648,7 +691,7 @@ async fn reload_router_from_path(
     cfg.warnings.extend(policy_warnings);
     // Reload replaces the routing policy, not the live adapter or OS routes.
     #[cfg(windows)]
-    let cfg = if let Some(active) = &state.active_tun {
+    let cfg = if let Some(active) = &state.current_tun() {
         let mut cfg = cfg;
         let warnings = crate::tun::validate_capture(active, &cfg, &providers.proxy_sets, false, false).await?;
         cfg.warnings.extend(warnings);
@@ -657,7 +700,12 @@ async fn reload_router_from_path(
         cfg
     };
     let blocked_local_ports = state.blocked_local_ports.clone();
-    work.run(move || build_reload_router(cfg, providers, path.parent(), blocked_local_ports, current)).await
+    #[cfg(windows)]
+    let plan = state.runtime_tun.as_ref().map(|_| crate::tun::runtime::Plan::new(&cfg, &providers));
+    let next = work.run(move || build_reload_router(cfg, providers, path.parent(), blocked_local_ports, current)).await?;
+    #[cfg(windows)]
+    let next = PendingPolicy { plan, ..next };
+    Ok(next)
 }
 
 fn build_reload_router(
@@ -706,7 +754,7 @@ fn build_reload_router(
     warnings.extend(providers.warnings);
     warnings.extend(outbounds.warnings.clone());
     warnings.extend(router.warnings.clone());
-    Ok(PendingPolicy { router, format: cfg.source_format, warnings, caches: providers.caches })
+    Ok(PendingPolicy { #[cfg(windows)] plan: None, router, format: cfg.source_format, warnings, caches: providers.caches })
 }
 
 fn request_content_length(headers: &[httparse::Header<'_>]) -> Result<usize, &'static str> {
@@ -969,6 +1017,8 @@ mod tests {
             warnings: RwLock::new(vec![]),
             blocked_local_ports: vec![],
             listeners: [None; 6],
+            #[cfg(windows)]
+            runtime_tun: None,
             active_tun: None,
             tun_task: std::sync::Mutex::new(None),
             tun_active: std::sync::atomic::AtomicBool::new(false),

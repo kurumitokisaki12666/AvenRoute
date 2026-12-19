@@ -3,8 +3,17 @@ use tokio::net::{TcpSocket, TcpStream};
 
 #[cfg(windows)]
 mod win {
-    use std::{io, net::SocketAddr, os::windows::io::AsRawSocket, sync::OnceLock};
-    static INDICES: OnceLock<[u32; 2]> = OnceLock::new();
+    use std::{io, net::SocketAddr, os::windows::io::AsRawSocket, sync::atomic::{AtomicU64, Ordering}};
+    static INDICES: AtomicU64 = AtomicU64::new(0);
+
+    fn indices() -> Option<[u32; 2]> {
+        let pair = INDICES.load(Ordering::Acquire);
+        (pair != 0).then_some([pair as u32, (pair >> 32) as u32])
+    }
+
+    pub fn disable() {
+        INDICES.store(0, Ordering::Release);
+    }
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn setsockopt(s: usize, level: i32, option: i32, data: *const u32, size: i32) -> i32;
@@ -58,11 +67,11 @@ mod win {
         }
     }
     pub fn active() -> bool {
-        INDICES.get().is_some()
+        indices().is_some()
     }
     pub async fn resolve(host: &str, early: crate::dns::race::Hint<'_>) -> io::Result<Vec<std::net::IpAddr>> {
         use windows_sys::Win32::NetworkManagement::Dns::{DNS_TYPE_A, DNS_TYPE_AAAA};
-        let ids = *INDICES.get().ok_or(io::ErrorKind::NotConnected)?;
+        let ids = indices().ok_or(io::ErrorKind::NotConnected)?;
         let ips = crate::dns::race::families(
             resolve_family(host, DNS_TYPE_A, ids[0]),
             resolve_family(host, DNS_TYPE_AAAA, ids[1]),
@@ -128,13 +137,14 @@ mod win {
         .await?
     }
     pub fn enable() -> io::Result<()> {
-        let ids = INDICES.get_or_init(|| [choose(false), choose(true)]);
-        if *ids == [0, 0] {
+        let ids = [choose(false), choose(true)];
+        if ids == [0, 0] {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "TUN: 无可用出口接口",
             ));
         }
+        INDICES.store(u64::from(ids[0]) | (u64::from(ids[1]) << 32), Ordering::Release);
         eprintln!(
             "[tun] pre-capture interfaces IPv4={} IPv6={}",
             ids[0], ids[1]
@@ -155,7 +165,7 @@ mod win {
         Ok(())
     }
     pub fn bind(s: &impl AsRawSocket, addr: SocketAddr) -> io::Result<()> {
-        if let Some(ids) = INDICES.get()
+        if let Some(ids) = indices()
             && !addr.ip().is_loopback()
         {
             apply(
@@ -183,7 +193,7 @@ mod win {
     }
 }
 #[cfg(windows)]
-pub use win::{active, bind, enable, resolve};
+pub use win::{active, bind, enable, disable, resolve};
 #[cfg(not(windows))]
 pub fn bind<T>(_: &T, _: SocketAddr) -> io::Result<()> {
     Ok(())

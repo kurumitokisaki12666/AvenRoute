@@ -116,13 +116,14 @@ pub enum RewriteAction {
         body: Vec<u8>,
     },
     /// Pass through, optionally mutating request headers.
-    Pass,
+    Pass(Vec<crate::hooks::Op>),
 }
 
 #[derive(Default)]
 struct Compiled {
     config: RewriteConfig,
     patterns: Vec<regex::Regex>,
+    programs: Vec<crate::hooks::Program>,
 }
 pub struct RewriteEngine {
     cfg: RwLock<Compiled>,
@@ -145,7 +146,6 @@ impl RewriteEngine {
     // Compile the complete candidate before replacing the previous policy.
     pub fn update(&self, next: RewriteConfig) -> bool {
         if next.mitm.enabled
-            || next.scripts.iter().any(|r| r.enabled)
             || next.map_locals.iter().any(|r| {
                 !(200..=599).contains(&r.status)
                     || http::HeaderValue::from_str(&r.content_type).is_err()
@@ -158,7 +158,7 @@ impl RewriteEngine {
                     || r.replacement.contains(['\r', '\n'])
             })
             || next.header_rewrites.iter().any(|r| {
-                r.scope != "request"
+                !matches!(r.scope.as_str(), "request" | "response")
                     || !matches!(r.action.as_str(), "set" | "delete")
                     || http::header::HeaderName::from_bytes(r.header.as_bytes()).is_err()
                     || http::HeaderValue::from_str(&r.value).is_err()
@@ -179,6 +179,9 @@ impl RewriteEngine {
         {
             return false;
         }
+        let Some(programs) = crate::hooks::compile(&next) else {
+            return false;
+        };
         let mut patterns = Vec::new();
         for pattern in next
             .map_locals
@@ -204,17 +207,18 @@ impl RewriteEngine {
         };
         *guard = Compiled {
             config: next,
+            programs,
             patterns,
         };
         true
     }
     pub fn evaluate_http(&self, url: &str, head: &mut Vec<u8>) -> RewriteAction {
         let Ok(guard) = self.cfg.read() else {
-            return RewriteAction::Pass;
+            return RewriteAction::Pass(vec![]);
         };
         let cfg = &guard.config;
         if !cfg.enabled {
-            return RewriteAction::Pass;
+            return RewriteAction::Pass(vec![]);
         }
         let mut patterns = guard.patterns.iter();
         for (rule, re) in cfg.map_locals.iter().zip(&mut patterns) {
@@ -244,7 +248,7 @@ impl RewriteEngine {
             }
         }
         for (rule, re) in cfg.header_rewrites.iter().zip(patterns) {
-            if !rule.enabled || !re.is_match(url) {
+            if !rule.enabled || rule.scope != "request" || !re.is_match(url) {
                 continue;
             }
             let Ok(text) = std::str::from_utf8(head) else {
@@ -267,7 +271,7 @@ impl RewriteEngine {
             result.push_str("\r\n");
             *head = result.into_bytes();
         }
-        RewriteAction::Pass
+        crate::hooks::run(&guard.programs, url, head)
     }
 }
 

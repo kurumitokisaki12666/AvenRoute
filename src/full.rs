@@ -8,6 +8,7 @@ mod ip_device;
 mod outbound;
 mod provider;
 mod rewrite;
+mod hooks;
 mod route;
 mod tun;
 

@@ -1003,9 +1003,9 @@ async fn handle_http(
             target,
             mut rewritten_head, url, head_only,
         } => {
-            if let crate::rewrite::RewriteAction::Respond { status, headers, body } =
-                tracker.rewrite.evaluate_http(&url, &mut rewritten_head)
-            {
+            let hooks = match tracker.rewrite.evaluate_http(&url, &mut rewritten_head) {
+                crate::rewrite::RewriteAction::Pass(hooks) => hooks,
+                crate::rewrite::RewriteAction::Respond { status, headers, body } => {
                 let mut reply = format!("HTTP/1.1 {status} Local\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
                 for (name, value) in headers {
                     if http::HeaderValue::from_str(&value).is_err() {
@@ -1017,7 +1017,8 @@ async fn handle_http(
                 client.write_all(reply.as_bytes()).await?;
                 if !head_only { client.write_all(&body).await?; }
                 return client.flush().await;
-            }
+                }
+            };
             let connection = timeout(CONNECT_TIMEOUT, router.connect(&target)).await;
             let (mut upstream, outbound_name) =
                 match connection.unwrap_or_else(|elapsed| Err(elapsed.into())) {
@@ -1034,6 +1035,10 @@ async fn handle_http(
                     }
                 };
             upstream.write_all(&rewritten_head).await?;
+            if !hooks.is_empty() {
+                let mut filtered = crate::hooks::Filter::new(upstream, hooks);
+                return tracked_relay(client, &mut filtered, tracker, &target, &outbound_name).await;
+            }
 
             tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await
         }

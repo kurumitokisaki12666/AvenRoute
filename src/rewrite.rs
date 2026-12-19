@@ -107,6 +107,8 @@ fn default_script_type() -> String {
     "http-request".to_owned()
 }
 
+// Evaluation is not yet wired to the forwarding path. Keep it test-only.
+#[cfg(test)]
 pub enum RewriteAction {
     /// Return a synthetic HTTP response directly (302/307 redirect, 403 reject, or Map Local).
     Respond {
@@ -144,7 +146,7 @@ impl RewriteEngine {
     }
 
     /// Evaluate Map Local and URL Rewrite rules against a plain HTTP request URL.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn evaluate_http(&self, url: &str) -> RewriteAction {
         let Ok(cfg) = self.cfg.read() else {
             return RewriteAction::Pass;
@@ -192,4 +194,21 @@ impl RewriteEngine {
         }
         RewriteAction::Pass
     }
+}
+
+#[test]
+fn preview_reject_response() {
+    let engine = RewriteEngine::new();
+    engine.update(RewriteConfig {
+        enabled: true,
+        url_rewrites: vec![UrlRewriteRule {
+            enabled: true, pattern: "example".into(), mode: "reject".into(), ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let RewriteAction::Respond { status, headers, body } = engine.evaluate_http("http://example.test")
+        else { panic!("expected rejection") };
+    assert_eq!(status, 403);
+    assert_eq!(headers[0].1, "text/plain");
+    assert!(!body.is_empty());
 }

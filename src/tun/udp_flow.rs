@@ -118,7 +118,11 @@ async fn run_flow(
     // Map real remote peer -> virtual destination (Fake-IP or real IP) so replies
     // from multiple servers or STUN/Full-Cone ports carry the exact right source IP:port!
     let mut peer_to_dest: HashMap<SocketAddr, (SocketAddr, Instant)> = HashMap::with_capacity(8);
-    let mut buffer = vec![0; 65_535];
+    // No thread-local borrow may cross an await. Drain only after readiness
+    // so even a maximum-size datagram needs no per-flow receive allocation.
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65_535]);
+    }
     let idle = sleep(IDLE_TIMEOUT);
     tokio::pin!(idle);
     loop {
@@ -139,9 +143,19 @@ async fn run_flow(
                 peer_to_dest.insert(pkt.peer, (pkt.destination, Instant::now()));
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
             }
-            result = socket.recv_from(&mut buffer) => {
-                let (n, from) = match result {
-                    Ok(packet) => packet,
+            ready = socket.readable() => {
+                if ready.is_err() { break; }
+                let result = BUFFER.with_borrow_mut(|buf| {
+                    let (n, from) = socket.try_recv_from(buf)?;
+                    let src = peer_to_dest.get(&from)
+                        .filter(|(_, t)| t.elapsed() < IDLE_TIMEOUT)
+                        .map_or(from, |(addr, _)| *addr);
+                    Ok::<_, std::io::Error>(reply(src, &buf[..n]))
+                });
+                match result {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Ok(true) => (),
+                    Ok(false) => break,
                     Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused |
                         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::HostUnreachable |
                         std::io::ErrorKind::NetworkUnreachable) => {
@@ -151,8 +165,6 @@ async fn run_flow(
                     Err(_) => break,
                 };
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
-                let reply_src = peer_to_dest.get(&from).filter(|(_, t)| t.elapsed() < IDLE_TIMEOUT).map_or(from, |(addr, _)| *addr);
-                if !reply(reply_src, &buffer[..n]) { break; }
             }
         }
     }
@@ -212,6 +224,28 @@ mod tests {
     use super::*;
     use tokio::net::UdpSocket;
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn shared_receive_buffer_keeps_large_datagrams_intact() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pool = FlowPool::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let key = FlowKey {
+            source: "192.0.2.9:2300".parse().unwrap(),
+            destination: peer.local_addr().unwrap(),
+            peer: peer.local_addr().unwrap(),
+            generation: 1,
+        };
+        pool.send(key, b"hello", move |_, bytes| tx.send(bytes.to_vec()).is_ok()).unwrap();
+        timeout(Duration::from_secs(3), async {
+            let (_, addr) = peer.recv_from(&mut [0; 8]).await.unwrap();
+            for size in [60000, 17, 16385] {
+                let payload = vec![size as u8; size];
+                peer.send_to(&payload, addr).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), payload);
+            }
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn alias_isolation_and_cross_port_reply() {

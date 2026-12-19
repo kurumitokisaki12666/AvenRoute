@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6+win.064
+
+- Merge routing failure handling, UDP policy invalidation, transactional reloads, URL-safe timeout diagnostics, REALITY and persistent XUDP fixes with Windows runtime TUN handoff.
+- Limit TUN TCP to 512 flows with 64 KiB buffers and up to eight larger Windows receive windows. Release completed flows earlier, retain delayed half-close replies and share UDP scratch space per worker.
+- Reduce relay and Hysteria2 buffer budgets. Run tests/windows_tun_memory.py on an isolated elevated Windows test host for the upload and working-set benchmark.
+
 ## 0.3.5+win.063 (bundled with Kazenlo 0.6.3)
 
 - Finish the controller's 401 response reliably when a request body arrives after its headers.

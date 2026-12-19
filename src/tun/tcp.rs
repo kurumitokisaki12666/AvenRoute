@@ -13,8 +13,12 @@ use tokio::task::AbortHandle;
 use super::packet::IpPacket;
 use crate::ip_device::IpDevice;
 
-const SOCKET_BUFFER: usize = if cfg!(target_os = "android") { 64 * 1024 } else { 512 * 1024 };
-const MAX_FLOWS: usize = if cfg!(target_os = "android") { 512 } else { 2048 };
+const SOCKET_BUFFER: usize = 64 * 1024;
+const MAX_FLOWS: usize = 512;
+// Windows upload throughput is sensitive to the advertised TCP window.
+// Bound the extra receive budget globally, not per adapter or per worker.
+#[cfg(windows)]
+static RX_BURST: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -23,6 +27,8 @@ struct FlowKey {
 }
 
 struct Flow {
+    #[cfg(windows)]
+    _rx_lease: Option<tokio::sync::SemaphorePermit<'static>>,
     socket: SocketHandle,
     bridge: DuplexStream,
     client: Option<DuplexStream>,
@@ -97,8 +103,14 @@ impl TcpLayer {
             if self.flows.len() >= MAX_FLOWS {
                 return;
             }
+            #[cfg(windows)]
+            let lease = RX_BURST.try_acquire().ok();
+            #[cfg(windows)]
+            let rx = if lease.is_some() { 512 * 1024 } else { SOCKET_BUFFER };
+            #[cfg(not(windows))]
+            let rx = SOCKET_BUFFER;
             let mut socket = Socket::new(
-                SocketBuffer::new(vec![0; SOCKET_BUFFER]),
+                SocketBuffer::new(vec![0; rx]),
                 SocketBuffer::new(vec![0; SOCKET_BUFFER]),
             );
             // Eliminate smoltcp's 10ms Delayed-ACK & Nagle stalls on local TUN
@@ -112,6 +124,8 @@ impl TcpLayer {
             let socket = self.sockets.add(socket);
             let (client, bridge) = duplex(SOCKET_BUFFER);
             new_flow = Some(Flow {
+                #[cfg(windows)]
+                _rx_lease: lease,
                 socket,
                 bridge,
                 client: Some(client),
@@ -150,7 +164,13 @@ impl TcpLayer {
             if flow.relay.is_some() {
                 flow.transfer(cx, socket, &mut send_buf);
             }
-            if socket.state() == State::Closed {
+            // After the final ACK no stream data can be delivered. Do not hold
+            // both socket rings and a bridge for the entire TIME_WAIT interval.
+            // Preserve CloseWait: a peer FIN can precede a large delayed reply.
+            if matches!(socket.state(), State::FinWait1 | State::FinWait2 | State::LastAck) {
+                socket.set_timeout(Some(Duration::from_secs(30)));
+            }
+            if matches!(socket.state(), State::Closed | State::TimeWait) {
                 self.sockets.remove(flow.socket);
                 return false;
             }

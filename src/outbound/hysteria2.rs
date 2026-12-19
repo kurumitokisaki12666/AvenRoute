@@ -137,7 +137,7 @@ pub async fn dial_quic(
     if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
-    let unit = if cfg!(target_os = "android") { 256 * 1024 } else { 1024 * 1024 };
+    let unit = 256 * 1024;
     transport.receive_window(quinn::VarInt::from_u32(16 * unit));
     transport.stream_receive_window(quinn::VarInt::from_u32(8 * unit));
     transport.send_window(u64::from(16 * unit));

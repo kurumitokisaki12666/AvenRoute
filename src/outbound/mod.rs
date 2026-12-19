@@ -394,6 +394,7 @@ impl OutboundManager {
         }
     }
 
+    #[cfg(test)]
     pub fn health_score(&self, name: &str) -> Option<u8> {
         let map = self.delay_history.read().ok()?;
         compute_health_score(map.get(name)?)

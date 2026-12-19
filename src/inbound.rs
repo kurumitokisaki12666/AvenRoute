@@ -339,7 +339,7 @@ impl ConnectionTracker {
     }
 }
 
-const RELAY_START: usize = if cfg!(target_os = "android") { 16 * 1024 } else { 32 * 1024 };
+const RELAY_START: usize = 16 * 1024;
 const RELAY_GROW: usize = if cfg!(target_os = "android") { 64 * 1024 } else { 128 * 1024 };
 const RELAY_GROW_AFTER: u64 = 64 * 1024;
 // A socket read and write each consume Tokio budget. Leave room for the
@@ -350,8 +350,8 @@ const RELAY_SLICE: u64 = 2 * 1024 * 1024;
 
 // One reusable buffer per worker and size class. A backpressured writer
 // keeps ownership of its outstanding bytes across polls, even on migration.
-// Bound active bulk leases to 64 MiB across the runtime for maximum throughput.
-static BULK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(if cfg!(target_os = "android") { 64 } else { 256 });
+// At most 64 active bulk leases (16 MiB on desktop), allocated on demand.
+static BULK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 thread_local! {
     static BURST_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     static BULK_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };

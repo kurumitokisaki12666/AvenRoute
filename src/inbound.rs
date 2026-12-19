@@ -1041,6 +1041,12 @@ async fn handle_http(
                         return Err(error);
                     }
                 };
+            if crate::hooks::has_body(&hooks) {
+                if !client.get_ref().peer_addr()?.ip().to_canonical().is_loopback() || !target.ip().is_some_and(|ip|ip.is_loopback()) || !outbound_name.eq_ignore_ascii_case("DIRECT") {
+                    return reply_http(client,403).await;
+                }
+                return timeout(Duration::from_secs(60),crate::payload::exchange(client,upstream,rewritten_head,hooks)).await?;
+            }
             upstream.write_all(&rewritten_head).await?;
             if !hooks.is_empty() {
                 let mut filtered = crate::hooks::Filter::new(upstream, hooks);

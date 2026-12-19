@@ -74,10 +74,15 @@ pub struct Program {
 pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
     let mut result = vec![];
     let mut count = 0;
-    for item in cfg.scripts.iter().filter(|x| x.enabled) {
+    for item in cfg
+        .scripts
+        .iter()
+        .filter(|x| x.enabled && x.hook_type != "cron")
+    {
         let response = match item.hook_type.as_str() {
             "http-request" => false,
             "http-response" => true,
+            "request-body" | "response-body" => true,
             _ => return None,
         };
         if item.pattern.trim().is_empty()
@@ -97,10 +102,17 @@ pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
             javascript(source, None, response)?;
             ops.push(Op {
                 condition: None,
-                name: String::new(),
+                name: if item.hook_type.ends_with("-body") {
+                    format!(":{}", item.hook_type)
+                } else {
+                    String::new()
+                },
                 value: Some(source.into()),
             });
         } else {
+            if item.hook_type.ends_with("-body") {
+                return None;
+            }
             for l in item
                 .script
                 .lines()
@@ -149,7 +161,7 @@ pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
     Some(result)
 }
 
-fn apply(head: &mut Vec<u8>, ops: &[Op], response: bool) -> bool {
+pub(crate) fn apply(head: &mut Vec<u8>, ops: &[Op], response: bool) -> bool {
     if ops.is_empty() {
         return true;
     }
@@ -165,6 +177,9 @@ fn apply(head: &mut Vec<u8>, ops: &[Op], response: bool) -> bool {
         .unwrap_or("")
         .to_owned();
     for op in ops {
+        if op.name.starts_with(':') {
+            continue;
+        }
         if op.name.is_empty() {
             let Some(changes) = javascript(
                 op.value.as_deref().unwrap_or_default(),
@@ -366,12 +381,17 @@ mod tests {
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-fn javascript(_: &str, _: Option<&str>, _: bool) -> Option<Vec<Op>> {
+pub(crate) fn javascript(_: &str, _: Option<&str>, _: bool) -> Option<Vec<Op>> {
     None
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn javascript(source: &str, token: Option<&str>, response: bool) -> Option<Vec<Op>> {
+fn execute(
+    source: &str,
+    token: Option<&str>,
+    response: bool,
+    body: Option<&str>,
+) -> Option<String> {
     use rquickjs::{Context, Function, Runtime};
     use std::time::{Duration, Instant};
     static LIMITER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -388,11 +408,12 @@ fn javascript(source: &str, token: Option<&str>, response: bool) -> Option<Vec<O
     let json = context.with(|ctx| {
         let invoke: Function = ctx
             .eval(
-                r#"(function(source,run,method,status){
-            const f=new Function("method","status",'"use strict";\n'+source);
+                r#"(function(source,run,method,status,body){
+            const f=new Function("method","status","body",'"use strict";\n'+source);
             if(!run)return "{}";
             const encode=JSON.stringify, proto=Object.getPrototypeOf, base=Object.prototype;
-            const out=f(method,status);
+            const out=f(method,status,body);
+            if(typeof body==="string"){if(typeof out!=="string") throw Error(); return out;}
             if(out===undefined)return "{}";
             if(!out||typeof out!=="object"||proto(out)!==base)throw Error();
             return encode(out);
@@ -412,9 +433,40 @@ fn javascript(source: &str, token: Option<&str>, response: bool) -> Option<Vec<O
             0
         };
         invoke
-            .call::<_, String>((source, token.is_some(), method, status))
+            .call::<_, String>((source, token.is_some(), method, status, body))
             .ok()
     })?;
+    Some(json)
+}
+
+pub fn has_body(ops: &[Op]) -> bool {
+    ops.iter().any(|o| o.name.starts_with(':'))
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn body(_: &[Op], _: bool, _: &str, _: String) -> Option<String> {
+    None
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn body(ops: &[Op], response: bool, token: &str, mut text: String) -> Option<String> {
+    let kind = if response {
+        ":response-body"
+    } else {
+        ":request-body"
+    };
+    for op in ops.iter().filter(|o| o.name == kind) {
+        text = execute(op.value.as_deref()?, Some(token), response, Some(&text))?;
+        if text.len() > 65536 {
+            return None;
+        }
+    }
+    Some(text)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn javascript(source: &str, token: Option<&str>, response: bool) -> Option<Vec<Op>> {
+    let json = execute(source, token, response, None)?;
     if json.len() > 8192 {
         return None;
     }

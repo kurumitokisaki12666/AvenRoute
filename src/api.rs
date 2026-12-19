@@ -447,6 +447,7 @@ async fn handle_client(
                 state.tracker.reset_policies();
                 write_empty(&mut stream, 204).await
             }
+            ("GET", "/rewrite/jobs") => write_json(&mut stream,200,&state.tracker.rewrite.jobs()).await,
             ("GET", "/rewrite") => {
                 let snap = state.tracker.rewrite.snapshot();
                 write_json(&mut stream, 200, &snap).await
@@ -455,7 +456,7 @@ async fn handle_client(
                 match serde_json::from_slice::<crate::rewrite::RewriteConfig>(body) {
                     Ok(cfg) => {
                         if !state.tracker.rewrite.update(cfg) {
-                            return write_json(&mut stream,400,&json!({"message":"unsupported or invalid plain HTTP rewrite"})).await;
+                            return write_json(&mut stream,400,&json!({"message":"invalid rewrite, script or local certificate"})).await;
                         }
                         write_empty(&mut stream, 204).await
                     }

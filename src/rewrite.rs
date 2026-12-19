@@ -52,6 +52,8 @@ pub struct ScriptHookRule {
     /// "http-request", "http-response", or "cron"
     #[serde(default = "default_script_type")]
     pub hook_type: String,
+    #[serde(default)]
+    pub interval_seconds: u32,
     pub pattern: String,
     #[serde(default)]
     pub script: String,
@@ -125,6 +127,20 @@ struct Compiled {
     config: RewriteConfig,
     patterns: Vec<regex::Regex>,
     programs: Vec<crate::hooks::Program>,
+    jobs: Vec<std::sync::Arc<Job>>,
+}
+struct Job {
+    id: String,
+    source: String,
+    pattern: regex::Regex,
+    period: std::time::Duration,
+    state: std::sync::Mutex<JobState>,
+}
+struct JobState {
+    next: std::time::Instant,
+    runs: u64,
+    errors: u64,
+    headers: Vec<crate::hooks::Op>,
 }
 pub struct RewriteEngine {
     cfg: RwLock<Compiled>,
@@ -136,6 +152,43 @@ impl RewriteEngine {
             cfg: RwLock::default(),
         }
     }
+    pub fn tick(&self) {
+        let jobs = match self.cfg.read() {
+            Ok(c) if c.config.enabled => c.jobs.clone(),
+            _ => return,
+        };
+        for job in jobs {
+            let Ok(mut state) = job.state.lock() else {
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if state.next > now {
+                continue;
+            }
+            state.next = now + job.period;
+            drop(state);
+            let result = crate::hooks::javascript(&job.source, Some("TIMER"), false);
+            if let Ok(mut s) = job.state.lock() {
+                s.runs += 1;
+                match result {
+                    Some(ops) => s.headers = ops,
+                    None => {
+                        s.errors += 1;
+                        s.headers.clear();
+                    }
+                }
+            }
+        }
+    }
+    pub fn jobs(&self) -> Value {
+        let Ok(cfg) = self.cfg.read() else {
+            return json!([]);
+        };
+        Value::Array(cfg.jobs.iter().filter_map(|job|{
+            let s=job.state.lock().ok()?;
+            Some(json!({"id":job.id,"runs":s.runs,"errors":s.errors,"interval_seconds":job.period.as_secs()}))
+        }).collect())
+    }
     pub fn snapshot(&self) -> Value {
         self.cfg
             .read()
@@ -146,6 +199,46 @@ impl RewriteEngine {
 
     // Compile the complete candidate before replacing the previous policy.
     pub fn update(&self, next: RewriteConfig) -> bool {
+        let mut jobs = Vec::new();
+        for rule in next
+            .scripts
+            .iter()
+            .filter(|r| r.enabled && r.hook_type == "cron")
+        {
+            if jobs.len() >= 8
+                || !(1..=86400).contains(&rule.interval_seconds)
+                || rule.script.len() > 8192
+                || rule.pattern.is_empty()
+                || rule.pattern.len() > 2048
+            {
+                return false;
+            }
+            let Some(source) = rule.script.trim().strip_prefix("js:") else {
+                return false;
+            };
+            if crate::hooks::javascript(source, None, false).is_none() {
+                return false;
+            }
+            let Ok(pattern) = regex::RegexBuilder::new(&rule.pattern)
+                .size_limit(256 * 1024)
+                .dfa_size_limit(128 * 1024)
+                .build()
+            else {
+                return false;
+            };
+            jobs.push(std::sync::Arc::new(Job {
+                id: rule.id.clone(),
+                source: source.into(),
+                pattern,
+                period: std::time::Duration::from_secs(rule.interval_seconds.into()),
+                state: std::sync::Mutex::new(JobState {
+                    next: std::time::Instant::now(),
+                    runs: 0,
+                    errors: 0,
+                    headers: vec![],
+                }),
+            }));
+        }
         let tls = if next.mitm.enabled {
             let Some(endpoint) = crate::local_tls::Endpoint::load(&next.mitm) else {
                 return false;
@@ -216,6 +309,7 @@ impl RewriteEngine {
         };
         *guard = Compiled {
             tls,
+            jobs,
             config: next,
             programs,
             patterns,
@@ -287,6 +381,17 @@ impl RewriteEngine {
             }
             result.push_str("\r\n");
             *head = result.into_bytes();
+        }
+        for job in guard.jobs.iter().filter(|j| j.pattern.is_match(url)) {
+            if let Ok(state) = job.state.lock()
+                && !crate::hooks::apply(head, &state.headers, false)
+            {
+                return RewriteAction::Respond {
+                    status: 431,
+                    headers: vec![],
+                    body: vec![],
+                };
+            }
         }
         crate::hooks::run(&guard.programs, url, head)
     }

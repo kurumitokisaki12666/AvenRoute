@@ -10,6 +10,7 @@ mod provider;
 mod rewrite;
 mod hooks;
 mod local_tls;
+mod payload;
 mod route;
 mod tun;
 
@@ -158,6 +159,17 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     };
 
     let mut cfg = config::load_config(config_path.as_deref(), &source)?;
+    if !check_only && cfg.source_format == "legacy-toml"
+        && let Ok(endpoint) = env::var("AVENROUTE_DESKTOP_API")
+    {
+        let addr = endpoint.parse::<std::net::SocketAddr>()?;
+        let token = env::var("AVENROUTE_DESKTOP_TOKEN")?;
+        if !addr.ip().is_loopback() || addr.port()==0 || token.len()!=64 || !token.bytes().all(|v|v.is_ascii_hexdigit()) {
+            return Err("invalid local controller".into());
+        }
+        cfg.external_controller=Some(addr);
+        cfg.secret=Some(token);
+    }
     #[cfg(windows)]
     let tun_enabled = match env::var("AVENROUTE_TUN_ENABLE").as_deref() {
         Ok("1") => true,
@@ -370,6 +382,16 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     }
     let shared_router = Arc::new(RwLock::new(Arc::clone(&router)));
     let tracker = Arc::new(ConnectionTracker::new());
+    if cfg.external_controller.is_some() {
+        let weak=Arc::downgrade(&tracker);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let Some(active)=weak.upgrade() else {break};
+                active.rewrite.tick();
+            }
+        });
+    }
     let auth: Arc<[AuthCredential]> = cfg.authentication.into();
     let slots = Arc::new(Semaphore::new(cfg.max_connections));
 

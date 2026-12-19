@@ -1,4 +1,4 @@
-//! Opt-in HTTP/1.1 debug endpoint for owned loopback origins. Never issues certificates.
+//! Opt-in HTTP/1.1 debug endpoint for owned origins. Never issues certificates.
 use crate::{
     hooks::Filter,
     rewrite::{MitmConfig, RewriteAction, RewriteEngine},
@@ -8,7 +8,7 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -16,13 +16,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 pub struct Endpoint(TlsAcceptor, TlsConnector);
 impl Endpoint {
     pub fn load(cfg: &MitmConfig) -> Option<Self> {
-        if cfg.hostnames.is_empty()
-            || cfg.hostnames.len() > 16
-            || !cfg.hostnames.iter().all(|s| {
-                s.parse::<SocketAddr>()
-                    .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0 && a.to_string() == *s)
-            })
-        {
+        if cfg.hostnames.is_empty() || cfg.hostnames.len() > 16 {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("AVENROUTE_LOCAL_TLS")?);
@@ -40,6 +34,15 @@ impl Endpoint {
         let chain = CertificateDer::pem_slice_iter(&read("server.pem")?)
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
+        let leaf = rustls::server::ParsedCertificate::try_from(chain.first()?).ok()?;
+        for authority in &cfg.hostnames {
+            let dest = Target::from_authority(authority).ok()?;
+            if dest.authority() != *authority || dest.ip().is_some_and(|v| !v.is_loopback()) {
+                return None;
+            }
+            let name = rustls::pki_types::ServerName::try_from(dest.host_str()).ok()?;
+            rustls::client::verify_server_name(&leaf, &name).ok()?;
+        }
         let key = PrivateKeyDer::from_pem_slice(&read("server-key.pem")?).ok()?;
         let mut roots = RootCertStore::empty();
         roots
@@ -65,8 +68,17 @@ impl Endpoint {
         let mut downstream = BufReader::new(self.0.accept(client).await?);
         let mut origin = self
             .1
-            .connect(target.ip().ok_or_else(invalid)?.into(), upstream)
+            .connect(
+                rustls::pki_types::ServerName::try_from(target.host_str())
+                    .map_err(|_| invalid())?,
+                upstream,
+            )
             .await?;
+        if let Some(sni) = downstream.get_ref().get_ref().1.server_name()
+            && !sni.eq_ignore_ascii_case(&target.host_str())
+        {
+            return Err(invalid());
+        }
         let mut raw = Vec::new();
         while !raw.ends_with(b"\r\n\r\n") {
             if (&mut downstream)
@@ -97,7 +109,11 @@ impl Endpoint {
         for h in req.headers.iter() {
             match h.name.to_ascii_lowercase().as_str() {
                 "host" => {
-                    if host || h.value != authority.as_bytes() {
+                    if host
+                        || !(h.value.eq_ignore_ascii_case(authority.as_bytes())
+                            || (target.port() == 443
+                                && h.value.eq_ignore_ascii_case(target.host_str().as_bytes())))
+                    {
                         return Err(invalid());
                     }
                     host = true;
@@ -132,6 +148,9 @@ impl Endpoint {
         head.extend_from_slice(b"\r\n");
         match engine.evaluate_http(&format!("https://{authority}{path}"), &mut head) {
             RewriteAction::Pass(ops) => {
+                if crate::hooks::has_body(&ops) {
+                    return crate::payload::exchange(&mut downstream, origin, head, ops).await;
+                }
                 origin.write_all(&head).await?;
                 let n = length.unwrap_or(0);
                 if tokio::io::copy(&mut (&mut downstream).take(n), &mut origin).await? != n {

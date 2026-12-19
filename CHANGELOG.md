@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0+win.069
+
+- Add certificate-matched debug origins, bounded HTTP text body hooks and periodic header jobs with run counters. Support an authenticated loopback controller alongside native desktop TOML listeners.
+
 ## 0.3.9+win.068
 
 - Add opt-in local HTTP/1.1 TLS debugging with owned certificates and verified loopback origins. No global trust changes.

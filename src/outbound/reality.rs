@@ -10,6 +10,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
+use ml_kem::{Decapsulate, Kem, KeyExport, MlKem768};
 use rand::RngCore;
 use sha2::{Digest, Sha256, Sha384};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -240,9 +241,11 @@ pub(super) async fn connect_reality_stream(
     let mut client_random = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut client_random);
 
+    let (dk, ek) = MlKem768::generate_keypair();
     let (client_hello_hs, auth_key) = build_reality_client_hello(
         &client_random,
         eph_public.as_bytes(),
+        &ek.to_bytes(),
         reality_shared.as_bytes(),
         &short_id,
         sni,
@@ -269,12 +272,8 @@ pub(super) async fn connect_reality_stream(
         | ((sh_payload[2] as usize) << 8)
         | (sh_payload[3] as usize);
     let server_hello_hs = sh_payload[..4 + sh_len.min(sh_payload.len() - 4)].to_vec();
-    let (cipher, server_eph_pub) = parse_server_hello(&server_hello_hs)?;
-
-    let tls_shared = eph_secret.diffie_hellman(&PublicKey::from(server_eph_pub));
-    if !tls_shared.was_contributory() {
-        return Err(reality_identity_error());
-    }
+    let (cipher, share) = parse_server_hello(&server_hello_hs)?;
+    let tls_shared = exchange_secret(share, &eph_secret, &dk)?;
 
     // TLS 1.3 Key Schedule (RFC 8446 Section 7.1)
     let mut transcript = Vec::with_capacity(client_hello_hs.len() + server_hello_hs.len() + 2048);
@@ -291,7 +290,7 @@ pub(super) async fn connect_reality_stream(
         &empty_hash,
         cipher.hash_len(),
     );
-    let handshake_secret = hkdf_extract(cipher, &derived1, tls_shared.as_bytes());
+    let handshake_secret = hkdf_extract(cipher, &derived1, &tls_shared);
 
     let ch_sh_hash = transcript_hash(cipher, &transcript);
     let client_hs_secret = hkdf_expand_label(
@@ -493,15 +492,23 @@ fn alpn_extension(exts: &mut Vec<u8>, protocols: &[String]) {
     }
 }
 
-fn key_share(exts: &mut Vec<u8>, grease: Option<u16>, public: &[u8; 32]) {
-    let mut shares = Vec::with_capacity(43);
-    shares.extend_from_slice(&(if grease.is_some() { 41u16 } else { 36 }).to_be_bytes());
+const HYBRID: u16 = 0x11ec;
+
+fn key_share(exts: &mut Vec<u8>, grease: Option<u16>, public: &[u8; 32], kem: &[u8]) {
+    let mut shares = vec![0, 0];
     if let Some(group) = grease {
         shares.extend_from_slice(&group.to_be_bytes());
         shares.extend_from_slice(&[0, 1, 0]);
     }
+    // RFC 10024: ML-KEM encapsulation key followed by the ephemeral X25519 share.
+    shares.extend_from_slice(&HYBRID.to_be_bytes());
+    shares.extend_from_slice(&1216u16.to_be_bytes());
+    shares.extend_from_slice(kem);
+    shares.extend_from_slice(public);
     shares.extend_from_slice(&[0, 29, 0, 32]);
     shares.extend_from_slice(public);
+    let size = (shares.len() - 2) as u16;
+    shares[..2].copy_from_slice(&size.to_be_bytes());
     extension(exts, 51, &shares);
 }
 
@@ -509,7 +516,7 @@ fn grease(nibble: u8) -> u16 {
     u16::from(nibble & 15) * 0x1010 + 0x0a0a
 }
 
-fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u8; 32]) {
+fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u8; 32], kem: &[u8]) {
     let random: [u8; 4] = rand::random();
     let group = grease(random[0]);
     let version = grease(random[1]);
@@ -520,7 +527,7 @@ fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u
     extension(exts, 23, &[]);
     extension(exts, 0xff01, &[0]);
     let mut groups = Vec::new();
-    vector16(&mut groups, &[group, 29, 23, 24]);
+    vector16(&mut groups, &[group, HYBRID, 29, 23, 24]);
     extension(exts, 10, &groups);
     extension(exts, 11, &[1, 0]);
     extension(exts, 35, &[]);
@@ -530,7 +537,7 @@ fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u
     vector16(&mut signatures, &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]);
     extension(exts, 13, &signatures);
     extension(exts, 18, &[]);
-    key_share(exts, Some(group), public);
+    key_share(exts, Some(group), public, kem);
     extension(exts, 45, &[1, 1]);
     let [hi, lo] = version.to_be_bytes();
     extension(exts, 43, &[6, hi, lo, 3, 4, 3, 3]);
@@ -544,6 +551,7 @@ fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u
 fn build_reality_client_hello(
     client_random: &[u8; 32],
     eph_pub: &[u8; 32],
+    kem: &[u8],
     reality_shared: &[u8; 32],
     short_id: &[u8; 8],
     sni: &str,
@@ -556,7 +564,7 @@ fn build_reality_client_hello(
     };
     let defaults = ["h2".to_owned(), "http/1.1".to_owned()];
     let alpn = if chrome && alpn.is_empty() { &defaults[..] } else { alpn };
-    if sni.len() > 253
+    if kem.len() != 1184 || sni.len() > 253
         || alpn.iter().any(|proto| proto.is_empty() || proto.len() > 255)
         || alpn.iter().map(|proto| proto.len() + 1).sum::<usize>() > 4096
     {
@@ -586,7 +594,7 @@ fn build_reality_client_hello(
 
     let mut exts = Vec::with_capacity(256);
     if chrome {
-        chrome_extensions(&mut exts, sni, alpn, eph_pub);
+        chrome_extensions(&mut exts, sni, alpn, eph_pub, kem);
         let size = 4 + body.len() + 2 + exts.len();
         if (256..512).contains(&size) {
             let padding = (512 - size).saturating_sub(4).max(1);
@@ -594,13 +602,13 @@ fn build_reality_client_hello(
         }
     } else {
         name_extension(&mut exts, sni);
-        extension(&mut exts, 10, &[0, 2, 0, 29]);
+        extension(&mut exts, 10, &[0, 4, 0x11, 0xec, 0, 29]);
         let mut signatures = Vec::new();
         vector16(&mut signatures, &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0807]);
         extension(&mut exts, 13, &signatures);
         alpn_extension(&mut exts, alpn);
         extension(&mut exts, 43, &[2, 3, 4]);
-        key_share(&mut exts, None, eph_pub);
+        key_share(&mut exts, None, eph_pub, kem);
     }
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
@@ -634,7 +642,26 @@ fn build_reality_client_hello(
     Ok((hs, auth_key))
 }
 
-fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, [u8; 32])> {
+fn exchange_secret(share: &[u8], eph: &x25519_dalek::StaticSecret, dk: &ml_kem::DecapsulationKey768) -> io::Result<Vec<u8>> {
+    let mut secret = Vec::with_capacity(64);
+    let classical = match share.len() {
+        32 => share,
+        1120 => {
+            let ct = ml_kem::ml_kem_768::Ciphertext::try_from(&share[..1088])
+                .map_err(|_| reality_identity_error())?;
+            secret.extend_from_slice(&dk.decapsulate(&ct));
+            &share[1088..]
+        }
+        _ => return Err(reality_identity_error()),
+    };
+    let key: [u8; 32] = classical.try_into().map_err(|_| reality_identity_error())?;
+    let shared = eph.diffie_hellman(&PublicKey::from(key));
+    if !shared.was_contributory() { return Err(reality_identity_error()); }
+    secret.extend_from_slice(shared.as_bytes());
+    Ok(secret)
+}
+
+fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, &[u8])> {
     if hs.len() < 4 + 2 + 32 + 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -666,11 +693,10 @@ fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, [u8; 32])> {
         if ext_type == 0x0033 && ext_len >= 36 {
             let group = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
             let klen = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
-            if group == 0x001d && klen == 32 && ext_len >= 4 + 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&hs[pos + 4..pos + 36]);
-                return Ok((cipher, key));
+            if ext_len == 4 + klen && matches!((group, klen), (29, 32) | (HYBRID, 1120)) {
+                return Ok((cipher, &hs[pos + 4..pos + ext_len]));
             }
+            return Err(reality_identity_error());
         }
         pos += ext_len;
     }
@@ -1068,6 +1094,24 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_server_share_derives_both_secrets() {
+        use ml_kem::Encapsulate;
+        let (dk, ek) = MlKem768::generate_keypair();
+        let (ct, pq) = ek.encapsulate();
+        let client = x25519_dalek::StaticSecret::from([11;32]);
+        let server = x25519_dalek::StaticSecret::from([12;32]);
+        let public = PublicKey::from(&server);
+        let mut share = ct.to_vec();
+        share.extend_from_slice(public.as_bytes());
+        let secret = exchange_secret(&share, &client, &dk).unwrap();
+        assert_eq!(&secret[..32], pq.as_slice());
+        assert_eq!(&secret[32..], server.diffie_hellman(&PublicKey::from(&client)).as_bytes());
+        share[1088..].fill(0);
+        assert!(exchange_secret(&share, &client, &dk).is_err());
+        assert!(exchange_secret(&share[..1119], &client, &dk).is_err());
+    }
+
+    #[test]
     fn reality_client_hello_session_id_decrypts_cleanly() {
         let server_secret = x25519_dalek::StaticSecret::from([7u8; 32]);
         let server_pub = PublicKey::from(&server_secret);
@@ -1077,9 +1121,11 @@ mod tests {
         let random = [0x42u8; 32];
         let short_id = decode_short_id(Some("0123456789abcdef")).unwrap();
 
+        let (_, ek) = MlKem768::generate_keypair();
         let (mut hs, auth_key) = build_reality_client_hello(
             &random,
             client_pub.as_bytes(),
+            &ek.to_bytes(),
             shared.as_bytes(),
             &short_id,
             "www.microsoft.com",
@@ -1099,7 +1145,7 @@ mod tests {
         assert_eq!(grease_id & 0x0f0f, 0x0a0a);
         assert_eq!(&hs[suites_offset + 4..suites_offset + 10], &[0x13, 1, 0x13, 2, 0x13, 3]);
         let (native, _) = build_reality_client_hello(
-            &random, client_pub.as_bytes(), shared.as_bytes(), &short_id,
+            &random, client_pub.as_bytes(), &ek.to_bytes(), shared.as_bytes(), &short_id,
             "www.microsoft.com", &["h2".to_owned()], None,
         ).unwrap();
         assert_eq!(&native[suites_offset..suites_offset + 4], &[0, 6, 0x13, 1]);

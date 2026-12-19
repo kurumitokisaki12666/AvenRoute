@@ -46,6 +46,8 @@ pub struct AuthCredential {
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct TunConfig {
     #[serde(default)]
+    pub ipv6: bool,
+    #[serde(default)]
     pub enable: bool,
     #[serde(default)]
     pub device: Option<String>,
@@ -882,7 +884,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         proxy_providers,
         rule_providers,
         rules,
-        default_target: if strict { "REJECT" } else { "DIRECT" }.to_owned(),
+        default_target: "REJECT".to_owned(),
         warnings,
     })
 }
@@ -1351,7 +1353,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
         .and_then(|r| r.get("final"))
         .and_then(|v| v.as_str())
         .map(|t| if t.eq_ignore_ascii_case("direct") { "DIRECT".to_owned() } else { t.to_owned() })
-        .unwrap_or_else(|| "DIRECT".to_owned());
+        .unwrap_or_else(|| "REJECT".to_owned());
 
     if let Some(route_rules) = root
         .get("route")

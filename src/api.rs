@@ -379,7 +379,12 @@ async fn handle_client(
                         }
                         // No cache writes from a timed-out parse can become visible.
                         // Publish only after the router swap, under the reload permit.
-                        *state.router.write().map_err(|_| io::Error::other("router unavailable"))? = router;
+                        {
+                            let mut active = state.router.write().map_err(|_| io::Error::other("router unavailable"))?;
+                            router.outbounds().set_smart_takeover(active.outbounds().smart_takeover());
+                            active.outbounds().invalidate_routes();
+                            *active = router;
+                        }
                         state.health_check_reload.notify_one();
                         match work.run(move || Ok(caches.publish())).await {
                             Ok(messages) => warns.extend(messages),
@@ -477,6 +482,7 @@ async fn handle_client(
                     tun_cfg.enable = true;
                     tun_cfg.device = Some(format!("fd-sock:{sock}"));
                     tun_cfg.mtu = Some(mtu);
+                    tun_cfg.ipv6 = payload.get("ipv6").and_then(Value::as_bool).unwrap_or(false);
                     tun_cfg.auto_route = false;
                     tun_cfg.dns_hijack = vec!["any:53".to_owned(), "tcp://any:53".to_owned()];
                     tun_cfg.sniff_tcp = true;
@@ -528,7 +534,7 @@ async fn handle_client(
                 state.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_empty(&mut stream, 204).await
             }
-            _ if path.starts_with("/group/") && path.ends_with("/delay") => {
+            ("GET", _) if path.starts_with("/group/") && path.len() > 13 && path.ends_with("/delay") => {
                 let router = state.current_router();
                 let raw_name = &path["/group/".len()..path.len() - "/delay".len()];
                 let name = url_decode(raw_name);
@@ -641,9 +647,12 @@ async fn reload_router_from_path(
     // swap the router when immutable process settings would be ignored.
     let restart = || io::Error::new(io::ErrorKind::Unsupported,
         "listener, credentials, connection limit, TUN or Fake-IP change requires a restart");
-    if compatible_only && (cfg.secret != state.secret
+    if cfg.secret != state.secret
         || cfg.authentication.as_slice() != state.authentication.as_ref()
-        || cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
+    {
+        return Err(restart());
+    }
+    if compatible_only && (cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
         || state.current_tun().as_ref().is_some_and(|active| *active != cfg.tun)) {
         return Err(restart());
     }
@@ -656,9 +665,7 @@ async fn reload_router_from_path(
         cfg.warnings.push("strict-routing downgraded true -> false".into());
     }
     if let Err(err) = current.outbounds().dns().validate_reload(&cfg.dns) {
-        // A Windows desktop session must explicitly restart for a new pool.
-        // A 204 with the old range would make saved and active policy diverge.
-        if compatible_only || cfg!(windows) {
+        if compatible_only || !cfg!(target_os = "android") {
             return Err(err);
         }
         // In hot-reload mode (e.g. Android resident core switching between

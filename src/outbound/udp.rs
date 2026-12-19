@@ -55,6 +55,7 @@ pub async fn run_udp_session(
     target: Target,
     dns: &DnsResolver,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mut on_send: impl FnMut(usize),
     mut on_reply: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<()> {
     super::check_udp_enabled(cfg)?;
@@ -74,6 +75,7 @@ pub async fn run_udp_session(
             crate::egress::tune_udp(&sock);
             sock.connect(remote).await?;
 
+            let master = evp_key(password.as_bytes(), cipher.key_len());
             let mut buf = vec![0u8; 65_535];
             let idle = tokio::time::sleep(UDP_SESSION_IDLE);
             tokio::pin!(idle);
@@ -82,7 +84,9 @@ pub async fn run_udp_session(
                     _ = &mut idle => break,
                     pkt = rx.recv() => {
                         let Some(payload) = pkt else { break };
-                        let sealed = seal_ss_udp_packet(cipher, password, &target, &payload)?;
+                        on_send(payload.len());
+                        let sealed = seal_ss_with_key(cipher, &master, &target, &payload)?;
+                        if sealed.len() > 65507 { continue; }
                         if !matches!(timeout(Duration::from_secs(4), sock.send(&sealed)).await, Ok(Ok(_))) {
                             break;
                         }
@@ -91,7 +95,7 @@ pub async fn run_udp_session(
                     res = sock.recv(&mut buf) => {
                         let Ok(n) = res else { break };
                         idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
-                        if let Ok(plain) = open_ss_udp_packet(cipher, password, &buf[..n]) {
+                        if let Ok(plain) = open_ss_with_key(cipher, &master, &buf[..n]) {
                             if !on_reply(&plain) { break; }
                         }
                     }
@@ -101,42 +105,7 @@ pub async fn run_udp_session(
         }
         "hysteria2" | "hy2" => {
             let password = cfg.password.as_deref().unwrap_or_default();
-            let alpn = if cfg.alpn.is_empty() {
-                vec!["h3".to_owned()]
-            } else {
-                cfg.alpn.clone()
-            };
-            let (_ep, conn) = dial_quic(
-                &cfg.server,
-                cfg.port,
-                cfg.sni.as_deref(),
-                cfg.skip_cert_verify,
-                &alpn,
-                dns,
-            )
-            .await?;
-
-            let mut ctrl = conn.open_uni().await.map_err(io::Error::other)?;
-            ctrl.write_all(&[0x00, 0x04, 0x00]).await?;
-            let (mut auth_s, mut auth_r) = conn.open_bi().await.map_err(io::Error::other)?;
-            let mut qpack = vec![0x00, 0x00, 0xD4, 0xD7, 0x50, 8];
-            qpack.extend_from_slice(b"hysteria");
-            qpack.extend_from_slice(&[0x51, 5]);
-            qpack.extend_from_slice(b"/auth");
-            qpack.extend_from_slice(&[0x27, 6]);
-            qpack.extend_from_slice(b"hysteria-auth");
-            qpack.push(password.len() as u8);
-            qpack.extend_from_slice(password.as_bytes());
-            let mut frame = Vec::new();
-            encode_quic_varint(0x01, &mut frame);
-            encode_quic_varint(qpack.len() as u64, &mut frame);
-            frame.extend_from_slice(&qpack);
-            auth_s.write_all(&frame).await?;
-            let _ = auth_s.finish();
-            let _ = timeout(Duration::from_secs(5), auth_r.read_to_end(2048)).await;
-
-            let session_id: u32 = rand::random::<u32>().max(1);
-            let mut pkt_id: u16 = 1;
+            let mut session = super::hy2_udp::Session::open(cfg, password, dns).await?;
             let idle = tokio::time::sleep(UDP_SESSION_IDLE);
             tokio::pin!(idle);
             loop {
@@ -144,26 +113,14 @@ pub async fn run_udp_session(
                     _ = &mut idle => break,
                     pkt = rx.recv() => {
                         let Some(payload) = pkt else { break };
-                        let dgram = build_hysteria2_udp_datagram(session_id, pkt_id, &target, &payload);
-                        pkt_id = pkt_id.wrapping_add(1).max(1);
-                        if conn.send_datagram(dgram.into()).is_err() {
-                            break;
-                        }
-                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+                        session.send(&target, &payload)?;
+                        on_send(payload.len());
                     }
-                    res = conn.read_datagram() => {
-                        let Ok(resp) = res else { break };
-                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
-                        if resp.len() >= 9
-                            && let Ok((addr_len, vlen)) = decode_quic_varint_slice(&resp[8..])
-                        {
-                            let start = 8 + vlen + (addr_len as usize);
-                            if start <= resp.len() && !on_reply(&resp[start..]) {
-                                break;
-                            }
-                        }
+                    reply = session.recv(&target) => {
+                        if !on_reply(&reply?) { break; }
                     }
                 }
+                idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
             }
             Ok(())
         }
@@ -198,6 +155,7 @@ pub async fn run_udp_session(
                     _ = &mut idle => break,
                     pkt = rx.recv() => {
                         let Some(payload) = pkt else { break };
+                        on_send(payload.len());
                         let mut frame = Vec::with_capacity(32 + payload.len());
                         encode_socks_addr(&mut frame, &target)?;
                         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -206,7 +164,7 @@ pub async fn run_udp_session(
                         if !matches!(timeout(Duration::from_secs(4), writer.write_all(&frame)).await, Ok(Ok(()))) {
                             break;
                         }
-                        let _ = writer.flush().await;
+                        timeout(Duration::from_secs(4), writer.flush()).await.map_err(|_| io::ErrorKind::TimedOut)??;
                         idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
                     }
                     res = read_trojan_udp_frame(&mut reader) => {
@@ -240,6 +198,15 @@ pub async fn run_udp_session(
                 let stream = vless::connect_vision_mux(Box::new(tcp), cfg, uuid).await?;
                 let (mut reader, mut writer) = tokio::io::split(stream);
                 let mut sent_first = false;
+                // Keep the decoder alive when the write branch wins mid-frame.
+                let activity = tokio::sync::Notify::new();
+                let mut replies = Box::pin(async {
+                    loop {
+                        let reply = read_xudp_reply(&mut reader, &target).await?;
+                        activity.notify_one();
+                        if !on_reply(&reply) { return io::Result::Ok(()); }
+                    }
+                });
                 let idle = tokio::time::sleep(UDP_SESSION_IDLE);
                 tokio::pin!(idle);
                 loop {
@@ -247,6 +214,7 @@ pub async fn run_udp_session(
                         _ = &mut idle => break,
                         pkt = rx.recv() => {
                             let Some(payload) = pkt else { break };
+                        on_send(payload.len());
                             let frame = if !sent_first {
                                 sent_first = true;
                                 encode_xudp_request(&target, &payload)?
@@ -256,17 +224,17 @@ pub async fn run_udp_session(
                             if !matches!(timeout(Duration::from_secs(4), writer.write_all(&frame)).await, Ok(Ok(()))) {
                                 break;
                             }
-                            let _ = writer.flush().await;
+                            timeout(Duration::from_secs(4), writer.flush()).await.map_err(|_| io::ErrorKind::TimedOut)??;
                             idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
                         }
-                        res = read_xudp_reply(&mut reader) => {
-                            let Ok(reply) = res else { break };
-                            idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
-                            if !on_reply(&reply) { break; }
-                        }
+                        _ = activity.notified() => idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE),
+                        result = &mut replies => return result,
                     }
                 }
                 return Ok(());
+            }
+            if !flow.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "Vision UDP requires TCP and REALITY"));
             }
             let alpn = transport.alpn(&cfg.alpn)?;
             let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
@@ -314,13 +282,14 @@ pub async fn run_udp_session(
                     _ = &mut idle => break,
                     pkt = rx.recv() => {
                         let Some(payload) = pkt else { break };
+                        on_send(payload.len());
                         let mut frame = Vec::with_capacity(2 + payload.len());
                         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                         frame.extend_from_slice(&payload);
                         if !matches!(timeout(Duration::from_secs(4), writer.write_all(&frame)).await, Ok(Ok(()))) {
                             break;
                         }
-                        let _ = writer.flush().await;
+                        timeout(Duration::from_secs(4), writer.flush()).await.map_err(|_| io::ErrorKind::TimedOut)??;
                         idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
                     }
                     res = async {
@@ -482,11 +451,15 @@ pub fn seal_ss_udp_packet(
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
     let key_len = cipher_key_len(cipher);
-    let master = evp_key(password.as_bytes(), key_len);
+    seal_ss_with_key(cipher, &evp_key(password.as_bytes(), key_len), target, payload)
+}
+
+fn seal_ss_with_key(cipher: SsCipher, master: &[u8], target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let key_len = cipher_key_len(cipher);
     let mut salt = vec![0u8; key_len];
     rand::thread_rng().fill_bytes(&mut salt);
 
-    let hk = Hkdf::<Sha1>::new(Some(&salt), &master);
+    let hk = Hkdf::<Sha1>::new(Some(&salt), master);
     let mut subkey = vec![0u8; key_len];
     hk.expand(b"ss-subkey", &mut subkey).map_err(|_|io::Error::other("invalid SS UDP subkey length"))?;
 
@@ -518,15 +491,19 @@ pub fn seal_ss_udp_packet(
 
 pub fn open_ss_udp_packet(cipher: SsCipher, password: &str, packet: &[u8]) -> io::Result<Vec<u8>> {
     let key_len = cipher_key_len(cipher);
+    open_ss_with_key(cipher, &evp_key(password.as_bytes(), key_len), packet)
+}
+
+fn open_ss_with_key(cipher: SsCipher, master: &[u8], packet: &[u8]) -> io::Result<Vec<u8>> {
+    let key_len = cipher_key_len(cipher);
     if packet.len() < key_len + 16 + 7 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SS UDP packet too short",
         ));
     }
-    let master = evp_key(password.as_bytes(), key_len);
     let salt = &packet[..key_len];
-    let hk = Hkdf::<Sha1>::new(Some(salt), &master);
+    let hk = Hkdf::<Sha1>::new(Some(salt), master);
     let mut subkey = vec![0u8; key_len];
     hk.expand(b"ss-subkey", &mut subkey).map_err(|_|io::Error::other("invalid SS UDP subkey length"))?;
 
@@ -845,7 +822,7 @@ async fn exchange_vless_udp(
                 let mut stream = vless::connect_vision_mux(Box::new(tcp), cfg, uuid).await?;
                 stream.write_all(&frame).await?;
                 stream.flush().await?;
-                read_xudp_reply(&mut stream).await
+                read_xudp_reply(&mut stream, target).await
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "VLESS Vision UDP timeout"))?;
@@ -947,7 +924,7 @@ fn encode_xudp_keep(payload: &[u8]) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
-async fn read_xudp_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+async fn read_xudp_reply(stream: &mut (impl AsyncRead + Unpin), target: &Target) -> io::Result<Vec<u8>> {
     let mut metadata = [0; 512]; // Xray's Mux metadata limit.
     loop {
         let len = usize::from(stream.read_u16().await?);
@@ -983,7 +960,16 @@ async fn read_xudp_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Ve
                 ));
             }
         }
-        // The metadata may include a source address; this API returns only the payload.
+        if len > 4 && status == 2 {
+            let mut expected = vec![2];
+            vless::encode_target(&mut expected, target)?;
+            // For names the peer may return its resolved IPv4/IPv6 address.
+            let resolved = target.ip().is_none() && len >= 8 && metadata[4..7] == expected[..3]
+                && matches!((metadata[7], len), (1, 12) | (3, 24));
+            if metadata[4..len] != expected && !resolved {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected XUDP source"));
+            }
+        }
         if options & 0x01 != 0 {
             let len = usize::from(stream.read_u16().await?);
             let mut payload = vec![0; len];
@@ -1016,80 +1002,14 @@ pub fn build_hysteria2_udp_datagram(
 }
 
 async fn exchange_hysteria2_udp(
-    cfg: &ProxyConfig,
-    password: &str,
-    target: &Target,
-    payload: &[u8],
-    dns: &DnsResolver,
+    cfg: &ProxyConfig, password: &str, target: &Target, payload: &[u8], dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
-    let alpn = if cfg.alpn.is_empty() {
-        vec!["h3".to_owned()]
-    } else {
-        cfg.alpn.clone()
-    };
-    let (_ep, conn) = dial_quic(
-        &cfg.server,
-        cfg.port,
-        cfg.sni.as_deref(),
-        cfg.skip_cert_verify,
-        &alpn,
-        dns,
-    )
-    .await?;
-
-    // Send QUIC Datagram after H3 auth
-    let mut ctrl = conn
-        .open_uni()
-        .await
-        .map_err(io::Error::other)?;
-    ctrl.write_all(&[0x00, 0x04, 0x00]).await?;
-    let (mut auth_s, mut auth_r) = conn
-        .open_bi()
-        .await
-        .map_err(io::Error::other)?;
-    let mut qpack = vec![0x00, 0x00, 0xD4, 0xD7, 0x50, 8];
-    qpack.extend_from_slice(b"hysteria");
-    qpack.extend_from_slice(&[0x51, 5]);
-    qpack.extend_from_slice(b"/auth");
-    // hysteria-auth literal
-    qpack.extend_from_slice(&[0x27, 6]);
-    qpack.extend_from_slice(b"hysteria-auth");
-    qpack.push(password.len() as u8);
-    qpack.extend_from_slice(password.as_bytes());
-    let mut frame = Vec::new();
-    encode_quic_varint(0x01, &mut frame);
-    encode_quic_varint(qpack.len() as u64, &mut frame);
-    frame.extend_from_slice(&qpack);
-    auth_s.write_all(&frame).await?;
-    let _ = auth_s.finish();
-    let _ = auth_r.read_to_end(2048).await;
-
-    let dgram = build_hysteria2_udp_datagram(1, 1, target, payload);
-    conn.send_datagram(dgram.into())
-        .map_err(|e| io::Error::other(format!("Hy2 datagram send: {e}")))?;
-
-    let resp = timeout(UDP_PROXY_TIMEOUT, conn.read_datagram())
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hy2 UDP recv timeout"))?
-        .map_err(io::Error::other)?;
-    if resp.len() < 9 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "short Hy2 UDP datagram",
-        ));
-    }
-    let (addr_len, vlen) = decode_quic_varint_slice(&resp[8..])?;
-    let start = 8 + vlen + (addr_len as usize);
-    if start > resp.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated Hy2 UDP datagram",
-        ));
-    }
-    Ok(resp[start..].to_vec())
+    let mut session = super::hy2_udp::Session::open(cfg, password, dns).await?;
+    session.send(target, payload)?;
+    timeout(UDP_PROXY_TIMEOUT, session.recv(target)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-fn decode_quic_varint_slice(buf: &[u8]) -> io::Result<(u64, usize)> {
+pub(super) fn decode_quic_varint_slice(buf: &[u8]) -> io::Result<(u64, usize)> {
     if buf.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "empty varint"));
     }
@@ -1215,6 +1135,44 @@ mod tests {
                 .unwrap();
             assert_eq!(reply, payload);
         }
+        // Also verify New + Keep on one bidirectional association. The independent
+        // reference only provides the server side; AvenRoute sends every frame.
+        let target = Target::new("127.0.0.1", echo_port).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (incoming, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let driver = run_udp_session(&cfg, target, &dns, rx, |_| {}, |reply| {
+            incoming.send(reply.to_vec()).is_ok()
+        });
+        let verify = async {
+            for (i, size) in [16, 4000, 1200, 64].into_iter().enumerate() {
+                let payload = vec![i as u8; size];
+                tx.send(payload.clone()).await.unwrap();
+                let data = replies.recv().await.unwrap();
+                assert_eq!(data.len(), payload.len());
+                assert!(data == payload);
+            }
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = driver => panic!("premature UDP closure: {result:?}"),
+                () = verify => {}
+            }
+        }).await.unwrap();
+
+    }
+
+    #[tokio::test]
+    async fn vision_half_frame_and_end() {
+        let target = Target::new("example.invalid", 443).unwrap();
+        let (mut client, mut peer) = tokio::io::duplex(64);
+        let frame = encode_xudp_keep(b"data").unwrap();
+        peer.write_all(&frame[..3]).await.unwrap();
+        let mut decoder = Box::pin(read_xudp_reply(&mut client, &target));
+        assert!(timeout(Duration::from_millis(5), &mut decoder).await.is_err());
+        peer.write_all(&frame[3..]).await.unwrap();
+        assert_eq!(decoder.await.unwrap(), b"data");
+        peer.write_all(&[0,4,0,0,3,0]).await.unwrap();
+        assert!(read_xudp_reply(&mut client,&target).await.is_err());
     }
 
     #[test]

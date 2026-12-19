@@ -76,7 +76,8 @@ fn parse_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
         return None;
     }
     let udp = UdpPacket::new_checked(&packet[ip.payload.clone()]).ok()?;
-    if udp.dst_port() == 0
+    if udp.dst_port() == 0 || udp.src_port() == 0
+        || matches!((udp.src_port(), udp.dst_port()), (546, 547) | (547, 546))
         || udp.checksum() == 0
         || !udp.verify_checksum(&ip.source.into(), &ip.destination.into())
     {
@@ -858,7 +859,7 @@ async fn run_data_plane(
     tracker: Arc<crate::inbound::ConnectionTracker>,
     mut tcp: tcp::TcpLayer,
     mtu: usize,
-    linux_ipv4_only: bool,
+    ipv4_only: bool,
     mut receive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<io::Result<Option<Vec<u8>>>>,
     send: impl Fn(Vec<u8>) + Clone + Send + Sync + 'static,
 ) -> io::Result<()> {
@@ -869,24 +870,10 @@ async fn run_data_plane(
     use tokio::sync::Semaphore;
     use tokio::time::{Instant, sleep, timeout};
 
-    let udp_slots = Arc::new(Semaphore::new(2048));
+    let udp_slots = Arc::new(Semaphore::new(128));
     let direct_flows = udp_flow::FlowPool::default();
-    let proxy_flows = udp_flow::ProxyFlowPool::default();
-    enum CachedUdpRoute {
-        Direct {
-            generation: usize,
-            peer: SocketAddr,
-            tx: tokio::sync::mpsc::Sender<udp_flow::DirectOutbound>,
-            leaf: String,
-        },
-        Proxy {
-            generation: usize,
-            tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-            leaf: String,
-        },
-    }
-    let udp_cache: Arc<std::sync::Mutex<std::collections::HashMap<(SocketAddr, SocketAddr), CachedUdpRoute>>> =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::with_capacity(256)));
+    let mut udp_cache = udp_flow::Mailboxes::default();
+    let (_lifetime, shutdown) = tokio::sync::watch::channel(());
     let mut timer = Box::pin(sleep(Duration::ZERO));
     while let Some(packet) = tokio::select! {
         packet = poll_fn(&mut receive) => packet?,
@@ -943,7 +930,7 @@ async fn run_data_plane(
                 }).abort_handle()
             }, &send);
             if let Some(delay) = tcp.poll_delay() {
-                timer.as_mut().reset(Instant::now() + delay);
+                timer.as_mut().reset(Instant::now() + delay.max(Duration::from_millis(1)));
                 if timer.as_mut().poll(cx).is_ready() {
                     cx.waker().wake_by_ref();
                 }
@@ -951,7 +938,7 @@ async fn run_data_plane(
             Poll::Pending::<Option<Vec<u8>>>
         }) => packet,
     } {
-        if packet.len() > mtu || (linux_ipv4_only && !linux_ipv4_ingress(&packet, mtu)) {
+        if !valid_ingress(&packet, mtu, ipv4_only) {
             continue;
         }
         // The TCP path validates the entire packet before giving it to smoltcp.
@@ -970,192 +957,110 @@ async fn run_data_plane(
             destination,
             payload,
         } = datagram;
-        // Fast-path: synchronous FIFO dispatch for established game/UDP flows
-        // (zero tokio::spawn, zero rule re-evaluation, zero packet reordering).
-        if !hijack {
-            let current_gen = router
-                .read()
-                .map(|r| Arc::as_ptr(&*r) as usize)
-                .unwrap_or(0);
-            let fast_sent = if let Ok(mut cache) = udp_cache.lock() {
-                if let Some(entry) = cache.get(&(source, destination)) {
-                    match entry {
-                        CachedUdpRoute::Direct {
-                            generation,
-                            peer,
-                            tx,
-                            leaf,
-                        } if *generation == current_gen && !tx.is_closed() => {
-                            let data = &packet[payload.clone()];
-                            let _ = tx.try_send(udp_flow::DirectOutbound {
-                                peer: *peer,
-                                destination,
-                                payload: data.to_vec(),
-                            });
-                            tracker.add_policy_traffic(leaf, data.len() as u64, 0);
-                            true
-                        }
-                        CachedUdpRoute::Proxy {
-                            generation,
-                            tx,
-                            leaf,
-                        } if *generation == current_gen && !tx.is_closed() => {
-                            let data = &packet[payload.clone()];
-                            let _ = tx.try_send(data.to_vec());
-                            tracker.add_policy_traffic(leaf, data.len() as u64, 0);
-                            true
-                        }
-                        _ => {
-                            cache.remove(&(source, destination));
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if fast_sent {
-                continue;
-            }
-        }
-        let Ok(permit) = Arc::clone(&udp_slots).try_acquire_owned() else {
-            continue;
-        };
-        let router = Arc::clone(&router);
-        let tracker = Arc::clone(&tracker);
+        let Ok((active, mut epoch)) = router.read().map(|r| (r.clone(), r.outbounds().routes())) else { continue };
+        let generation = *epoch.borrow();
+        let mut stop = shutdown.clone();
         let send = send.clone();
-        let direct_flows = direct_flows.clone();
-        let proxy_flows = proxy_flows.clone();
-        let udp_cache = Arc::clone(&udp_cache);
+        if hijack {
+            let Ok(permit) = udp_slots.clone().try_acquire_owned() else { continue };
+            let shared = router.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                tokio::select! {
+                    biased;
+                    _ = epoch.changed() => {}
+                    _ = stop.changed() => {}
+                    reply = crate::dns::listener_reply(&shared, &packet[payload]) => {
+                        if let Some(raw) = reply.and_then(|r| udp_reply(destination, source, &r, mtu)) { send(raw); }
+                    }
+                }
+            });
+            continue;
+        }
+        let Some(mut rx) = udp_cache.enqueue((source, destination), generation, &packet[payload], mtu) else { continue };
+        let tracker = tracker.clone();
+        let direct = direct_flows.clone();
+        let version = epoch.clone();
+        let lifetime = stop.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let payload = &packet[payload];
-            if hijack {
-                if let Some(reply) = crate::dns::listener_reply(&router, payload).await
-                    && let Some(raw) = udp_reply(destination, source, &reply, mtu)
-                {
-                    send(raw);
+            let session = async {
+                let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else { return };
+                let (outbound, effective, resolved) = active.decide_udp(&target).await;
+                let manager = active.outbounds();
+                let leaf = manager.resolve_leaf_name(&outbound);
+                if version.has_changed().unwrap_or(true) { return; }
+                if let Some(cfg) = manager.lookup_persistent_udp_proxy(&leaf) {
+                    let _ = crate::outbound::udp::run_udp_session(&cfg, effective, manager.dns(), rx,
+                        |n| tracker.add_policy_traffic(&leaf, n as u64, 0),
+                        |reply| {
+                            if version.has_changed().unwrap_or(true) { return false; }
+                            if let Some(raw) = udp_reply(destination, source, reply, mtu) {
+                                tracker.add_policy_traffic(&leaf, 0, reply.len() as u64);
+                                send(raw);
+                            }
+                            true
+                        }).await;
+                    return;
                 }
-                return;
-            }
-            let shared_router = router;
-            let router = shared_router.read().unwrap().clone();
-            let generation = Arc::as_ptr(&router) as usize;
-            let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else {
-                return;
-            };
-            let (outbound, effective, resolved) = router.decide_udp(&target).await;
-            let leaf_name = router.outbounds().resolve_leaf_name(&outbound);
-            if let Some(proxy_cfg) = router.outbounds().lookup_persistent_udp_proxy(&outbound) {
-                tracker.add_policy_traffic(&leaf_name, payload.len() as u64, 0);
-                let key = udp_flow::ProxyFlowKey {
-                    source,
-                    destination,
-                    outbound: leaf_name.clone(),
-                    generation,
-                };
-                let flow_leaf = leaf_name.clone();
-                let dns = Arc::clone(router.outbounds().dns());
-                if let Some(tx) = proxy_flows.send(key, proxy_cfg, effective, dns, payload, move |reply| {
-                    if !shared_router
-                        .read()
-                        .is_ok_and(|current| Arc::ptr_eq(&current, &router))
-                    {
-                        return false;
-                    }
-                    tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
-                    if let Some(raw) = udp_reply(destination, source, reply, mtu) {
-                        send(raw);
-                    }
-                    true
-                }) && let Ok(mut cache) = udp_cache.lock()
-                {
-                    if cache.len() >= 4096 {
-                        cache.retain(|_, v| match v {
-                            CachedUdpRoute::Direct { tx, .. } => !tx.is_closed(),
-                            CachedUdpRoute::Proxy { tx, .. } => !tx.is_closed(),
-                        });
-                    }
-                    cache.insert(
-                        (source, destination),
-                        CachedUdpRoute::Proxy {
-                            generation,
-                            tx,
-                            leaf: leaf_name,
-                        },
-                    );
-                }
-                return;
-            }
-            let reply = match router
-                .outbounds()
-                .exchange_udp(&outbound, &effective, payload)
-                .await
-            {
-                Ok(Some(reply)) => {
-                    tracker.add_policy_traffic(&leaf_name, payload.len() as u64, reply.len() as u64);
-                    reply
-                }
-                Ok(None) => {
-                    let Ok(peer) = direct_udp_peer(&effective, router.outbounds(), resolved.as_deref()).await else {
-                        return;
-                    };
-                    if !shared_router
-                        .read()
-                        .is_ok_and(|current| Arc::ptr_eq(&current, &router))
-                    {
-                        return;
-                    }
-                    tracker.add_policy_traffic(&leaf_name, payload.len() as u64, 0);
-                    let key = udp_flow::FlowKey {
-                        source,
-                        destination,
-                        peer,
-                        generation,
-                    };
-                    let flow_leaf = leaf_name.clone();
-                    if let Some(tx) = direct_flows.send(key, payload, move |reply_src, reply| {
-                        if !shared_router
-                            .read()
-                            .is_ok_and(|current| Arc::ptr_eq(&current, &router))
-                        {
-                            return false;
-                        }
-                        tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
-                        if let Some(raw) = udp_reply(reply_src, source, reply, mtu) {
+                if manager.is_direct(&leaf) {
+                    let Ok(peer) = direct_udp_peer(&effective, manager, resolved.as_deref()).await else { return };
+                    let key = udp_flow::FlowKey { source, destination, peer, generation };
+                    let replies = tracker.clone();
+                    let name = leaf.clone();
+                    let live = version.clone();
+                    let Some(tx) = direct.get_or_spawn(key, version.clone(), lifetime, move |from, reply| {
+                        if live.has_changed().unwrap_or(true) { return false; }
+                        if let Some(raw) = udp_reply(from, source, reply, mtu) {
+                            replies.add_policy_traffic(&name, 0, reply.len() as u64);
                             send(raw);
                         }
                         true
-                    }) && let Ok(mut cache) = udp_cache.lock()
-                    {
-                        if cache.len() >= 4096 {
-                            cache.retain(|_, v| match v {
-                                CachedUdpRoute::Direct { tx, .. } => !tx.is_closed(),
-                                CachedUdpRoute::Proxy { tx, .. } => !tx.is_closed(),
-                            });
-                        }
-                        cache.insert(
-                            (source, destination),
-                            CachedUdpRoute::Direct {
-                                generation,
-                                peer,
-                                tx,
-                                leaf: leaf_name,
-                            },
-                        );
+                    }) else { return };
+                    loop {
+                        let data = tokio::select! {
+                            _ = tx.closed() => break,
+                            res = timeout(Duration::from_secs(120), rx.recv()) => match res { Ok(Some(data)) => data, _ => break },
+                        };
+                        let len = data.len();
+                        if version.has_changed().unwrap_or(true) { break; }
+                        if tx.send(udp_flow::DirectOutbound { peer, destination, payload: data }).await.is_ok() {
+                            tracker.add_policy_traffic(&leaf, len as u64, 0);
+                        } else { udp_flow::dropped(); }
                     }
                     return;
                 }
-                Err(_) => return,
+                while let Ok(Some(data)) = timeout(Duration::from_secs(120), rx.recv()).await {
+                    let Ok(Some(reply)) = manager.exchange_udp(&leaf, &effective, &data).await else { break };
+                    if version.has_changed().unwrap_or(true) { break; }
+                    if let Some(raw) = udp_reply(destination, source, &reply, mtu) {
+                        tracker.add_policy_traffic(&leaf, data.len() as u64, reply.len() as u64);
+                        send(raw);
+                    }
+                }
             };
-            if let Some(raw) = udp_reply(destination, source, &reply, mtu) {
-                send(raw);
+            tokio::select! {
+                biased;
+                _ = epoch.changed() => {}
+                _ = stop.changed() => {}
+                _ = session => {}
             }
         });
     }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
+fn valid_ingress(raw: &[u8], mtu: usize, ipv4_only: bool) -> bool {
+    if raw.len() > mtu { return false; }
+    match raw.first().map(|b| b >> 4) {
+        Some(4) => linux_ipv4_ingress(raw, mtu),
+        Some(6) if !ipv4_only => packet::IpPacket::parse(raw).is_some_and(|ip| {
+            ip.payload.end == raw.len() && !ip.source.is_unspecified() && !ip.source.is_multicast()
+                && !ip.destination.is_unspecified() && !ip.destination.is_multicast()
+                && matches!(ip.protocol, smoltcp::wire::IpProtocol::Tcp | smoltcp::wire::IpProtocol::Udp)
+        }),
+        _ => false,
+    }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android", test))]
@@ -1169,7 +1074,7 @@ fn linux_ipv4_ingress(raw: &[u8], mtu: usize) -> bool {
     };
     let source = ip.src_addr();
     let dest = ip.dst_addr();
-    if ip.header_len() < 20
+    if ip.header_len() < 20 || usize::from(ip.total_len()) != raw.len()
         || ip.more_frags()
         || ip.frag_offset() != 0
         || !ip.verify_checksum()
@@ -1272,6 +1177,7 @@ mod tests {
         let source = "198.18.0.1:50000".parse().unwrap();
         let destination = "192.0.2.1:53".parse().unwrap();
         let raw = build_udp_packet(source, destination, b"hello").unwrap();
+        assert!(valid_ingress(&raw, raw.len(), false));
         assert!(linux_ipv4_ingress(&raw, raw.len()));
         assert!(!linux_ipv4_ingress(&raw, raw.len() - 1));
 
@@ -1292,6 +1198,47 @@ mod tests {
                 build_udp_packet(src.parse().unwrap(), dst.parse().unwrap(), b"hello").unwrap();
             assert!(!linux_ipv4_ingress(&raw, 1500), "accepted {src} -> {dst}");
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn udp_policy_change_revokes_the_live_direct_socket() {
+        use crate::{config::{RawRule, RouteMode}, geoip::GeoIpDb, route::Sites};
+        use tokio::time::{timeout, Duration};
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = peer.local_addr().unwrap();
+        let src = "192.0.2.9:32000".parse().unwrap();
+        let manager = Arc::new(OutboundManager::new(vec![], &Default::default(), vec![],
+            Arc::new(crate::dns::DnsResolver::new(&Default::default())), vec![]));
+        let policy = Arc::new(Router::new(vec![RawRule::Mihomo("MATCH,REJECT".into())],
+            &Default::default(), "REJECT".into(), "REJECT".into(), RouteMode::Direct, manager,
+            Arc::new(GeoIpDb::load(None,None)), false, Sites::default()).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (replies, mut inbound) = tokio::sync::mpsc::unbounded_channel();
+        let table = Arc::new(RwLock::new(policy.clone()));
+        let task = tokio::spawn(async move {
+            run_data_plane(TunConfig::default(), table,
+                Arc::new(crate::inbound::ConnectionTracker::new()),
+                tcp::TcpLayer::new(Ipv4Addr::new(192,0,2,1),None,1400), 1400, false,
+                |cx| rx.poll_recv(cx).map(Ok), move |raw| { let _ = replies.send(raw); }).await
+        });
+        for i in 0..16 {
+            tx.send(build_udp_packet(src,dest,&[i]).unwrap()).await.unwrap();
+        }
+        let mut buf = [0;16];
+        let mut addr = None;
+        for i in 0..16 {
+            let (n,from) = timeout(Duration::from_secs(3),peer.recv_from(&mut buf)).await.unwrap().unwrap();
+            assert_eq!(&buf[..n], &[i]);
+            assert_eq!(*addr.get_or_insert(from), from);
+        }
+        policy.set_mode(RouteMode::Rule);
+        tx.send(build_udp_packet(src,dest,b"deny").unwrap()).await.unwrap();
+        peer.send_to(b"stale",addr.unwrap()).await.unwrap();
+        assert!(timeout(Duration::from_millis(150),peer.recv_from(&mut buf)).await.is_err());
+        assert!(inbound.try_recv().is_err());
+        drop(tx);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1339,6 +1286,8 @@ mod tests {
         let source = "[fd00:a7e0:726f::2]:53000".parse().unwrap();
         let destination = "[2001:db8::53]:53".parse().unwrap();
         let mut query = build_udp_packet(source, destination, b"query").unwrap();
+        assert!(valid_ingress(&query, 1400, false));
+        assert!(!valid_ingress(&query, 1400, true));
         let end = query.len();
         query.extend_from_slice(b"trailing");
         let request = parse_udp_datagram(&query).unwrap();

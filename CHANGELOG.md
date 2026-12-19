@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.3.5-rc.1 (Windows candidate)
+## 0.3.5+win.063 (bundled with Kazenlo 0.6.3)
+
+- Wait for both Windows source addresses to leave the tentative state before adding capture routes and reporting readiness.
+- Avoid IPv4 ranges already in use by another interface and only configure adapter DNS when DNS hijacking is requested.
 
 - Add a session-scoped Windows TUN switch. The desktop sets AVENROUTE_RUNTIME_TUN=1 with a loopback controller and nonempty secret. GET /configs advertises windows-tun-switch. PATCH /tun/windows accepts an enabled boolean and shares reload admission. Explicit AVENROUTE_TUN_ENABLE overrides disable the runtime switch.
 - Validate live capture against refreshed policy, select current egress interfaces before adding routes and release binding on disable. Listener sockets and policy remain resident.

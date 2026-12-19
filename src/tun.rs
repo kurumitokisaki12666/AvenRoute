@@ -215,7 +215,120 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 }
 
 #[cfg(windows)]
+fn tun_ipv4(occupied: [bool; 2]) -> io::Result<Ipv4Addr> {
+    match occupied {
+        [false, _] => Ok(Ipv4Addr::new(198, 18, 0, 1)),
+        [true, false] => Ok(Ipv4Addr::new(198, 19, 0, 1)),
+        _ => Err(io::Error::new(io::ErrorKind::AddrInUse,
+            "Windows TUN address conflict: both 198.18.0.0/16 and 198.19.0.0/16 are in use")),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn tun_avoids_another_adapters_subnet() {
+    assert_eq!(tun_ipv4([false, true]).unwrap().octets(), [198, 18, 0, 1]);
+    assert_eq!(tun_ipv4([true, false]).unwrap().octets(), [198, 19, 0, 1]);
+    assert_eq!(tun_ipv4([true, true]).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+}
+
+#[cfg(windows)]
+fn available_tun_ipv4() -> io::Result<Ipv4Addr> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::*,
+        Networking::WinSock::AF_INET,
+    };
+    let mut table = std::ptr::null_mut();
+    let mut occupied = [false; 2];
+    // SAFETY: IP Helper returns only AF_INET rows. The table owns the flexible
+    // array, and is released once after all reads of the inline addresses.
+    unsafe {
+        let rc = GetUnicastIpAddressTable(AF_INET, &mut table);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        if table.is_null() {
+            return Err(io::Error::other("missing Windows IPv4 address table"));
+        }
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*table).NumEntries as usize,
+        );
+        for row in rows {
+            let addr = row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
+            if let [198, n @ 18..=19, ..] = addr {
+                occupied[usize::from(n - 18)] = true;
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    tun_ipv4(occupied)
+}
+
+#[cfg(windows)]
+fn addresses_ready(states: [i32; 2]) -> io::Result<bool> {
+    use windows_sys::Win32::Networking::WinSock::{IpDadStateDuplicate, IpDadStatePreferred};
+    if states.contains(&IpDadStateDuplicate) {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "Windows TUN 地址冲突"));
+    }
+    Ok(states == [IpDadStatePreferred; 2])
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_tun_requires_both_addresses_before_handoff() {
+    use windows_sys::Win32::Networking::WinSock::{
+        IpDadStateDuplicate as DUP, IpDadStatePreferred as OK, IpDadStateTentative as WAIT,
+    };
+    assert!(!addresses_ready([WAIT, OK]).unwrap());
+    assert!(!addresses_ready([OK, WAIT]).unwrap());
+    assert!(addresses_ready([OK, OK]).unwrap());
+    assert_eq!(addresses_ready([DUP, OK]).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+}
+
+#[cfg(windows)]
+fn wait_for_tun_addresses(index: u32, ipv4: Ipv4Addr) -> io::Result<()> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::{GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW},
+        Networking::WinSock::*,
+    };
+    use std::time::{Duration, Instant};
+
+    // An Up interface may still have Tentative addresses for several seconds.
+    // Keep the old path until both source addresses have passed Windows DAD.
+    let mut v4 = SOCKADDR_IN { sin_family: AF_INET, ..Default::default() };
+    v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ipv4.octets());
+    let mut v6 = SOCKADDR_IN6 { sin6_family: AF_INET6, ..Default::default() };
+    v6.sin6_addr.u.Byte = TUN_IPV6.octets();
+    let state = |address| -> io::Result<i32> {
+        let mut row = MIB_UNICASTIPADDRESS_ROW {
+            InterfaceIndex: index, Address: address, ..Default::default()
+        };
+        // SAFETY: both address variants carry their family and the row is valid
+        // for the duration of this synchronous call. No table is retained.
+        let rc = unsafe { GetUnicastIpAddressEntry(&mut row) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(row.DadState)
+    };
+    let start = Instant::now();
+    loop {
+        let states = [state(SOCKADDR_INET { Ipv4: v4 })?, state(SOCKADDR_INET { Ipv6: v6 })?];
+        if addresses_ready(states)? {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(8) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut,
+                format!("Windows TUN 地址未就绪，接口 {index}，IPv4/IPv6 状态 {states:?}")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(windows)]
 pub(crate) struct WindowsTun {
+    ipv4: Ipv4Addr,
     routes: WindowsRoutes,
     session: Arc<wintun::Session>,
     name: String,
@@ -248,6 +361,7 @@ impl WindowsTun {
         if journal.pending(false)? {
             println!("TUN-RECOVERED {}",journal.recover(&wintun)?);
         }
+        let ipv4 = available_tun_ipv4()?;
         let adapter =
             wintun::Adapter::create(&wintun, name, "AvenRoute TUN", None).map_err(|e| {
                 io::Error::other(format!(
@@ -268,7 +382,7 @@ impl WindowsTun {
                 "address",
                 &ipv4_name,
                 "source=static",
-                "address=198.18.0.1",
+                &format!("address={ipv4}"),
                 "mask=255.255.0.0",
                 "gateway=none",
                 "store=active",
@@ -298,7 +412,7 @@ impl WindowsTun {
                 ],
             )?;
         }
-        if cfg.auto_route && !prefixes.is_empty() {
+        if cfg.auto_route && !prefixes.is_empty() && !cfg.dns_hijack.is_empty() {
             // Point Wintun IPv4 & IPv6 DNS into the TUN subnet so system DNS queries hit dns-hijack
             let _ = configure_wintun(
                 "IPv4 DNS",
@@ -308,7 +422,7 @@ impl WindowsTun {
                     "dnsservers",
                     &ipv4_name,
                     "source=static",
-                    "address=198.18.0.2",
+                    &format!("address=198.{}.0.2", ipv4.octets()[1]),
                     "register=none",
                     "validate=no",
                 ],
@@ -330,6 +444,7 @@ impl WindowsTun {
         let session = adapter
             .start_session(4 * 1024 * 1024)
             .map_err(|e| io::Error::other(format!("failed to start Wintun session: {e}")))?;
+        wait_for_tun_addresses(index, ipv4)?;
         let name = adapter.get_name().map_err(io::Error::other)?;
         let mut routes = WindowsRoutes {
             journal, name: name.clone(), guid: adapter.get_guid(), index,
@@ -346,6 +461,7 @@ impl WindowsTun {
             routes.installed = planned;
         }
         Ok(Self {
+            ipv4,
             routes,
             session: Arc::new(session),
             name,
@@ -362,6 +478,7 @@ impl WindowsTun {
     ) -> io::Result<()> {
         use tokio::sync::mpsc;
         let Self {
+            ipv4,
             session,
             name,
             mtu,
@@ -371,8 +488,8 @@ impl WindowsTun {
         // Keep routes installed for exactly the lifetime of this data plane.
         let routes = routes;
         println!("TUN-ROUTES {}", routes.installed.len());
-        let tcp = tcp::TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), Some(TUN_IPV6), mtu);
-        println!("TUN {name} 198.18.0.1/16 {TUN_IPV6}");
+        let tcp = tcp::TcpLayer::new(ipv4, Some(TUN_IPV6), mtu);
+        println!("TUN {name} {ipv4}/16 {TUN_IPV6}");
 
         let (packet_tx, mut packet_rx) = mpsc::channel(256);
         let recv_session = Arc::clone(&session);

@@ -95,9 +95,8 @@ pub async fn run_udp_session(
                     res = sock.recv(&mut buf) => {
                         let Ok(n) = res else { break };
                         idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
-                        if let Ok(plain) = open_ss_with_key(cipher, &master, &buf[..n]) {
-                            if !on_reply(&plain) { break; }
-                        }
+                        if let Ok(plain) = open_ss_with_key(cipher, &master, &buf[..n])
+                            && !on_reply(&plain) { break; }
                     }
                 }
             }

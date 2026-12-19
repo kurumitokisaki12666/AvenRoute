@@ -244,8 +244,7 @@ pub(super) async fn connect_reality_stream(
     let (dk, ek) = MlKem768::generate_keypair();
     let (client_hello_hs, auth_key) = build_reality_client_hello(
         &client_random,
-        eph_public.as_bytes(),
-        &ek.to_bytes(),
+        (eph_public.as_bytes(), &ek.to_bytes()),
         reality_shared.as_bytes(),
         &short_id,
         sni,
@@ -550,8 +549,7 @@ fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u
 
 fn build_reality_client_hello(
     client_random: &[u8; 32],
-    eph_pub: &[u8; 32],
-    kem: &[u8],
+    (eph_pub, kem): (&[u8; 32], &[u8]),
     reality_shared: &[u8; 32],
     short_id: &[u8; 8],
     sni: &str,
@@ -1124,8 +1122,7 @@ mod tests {
         let (_, ek) = MlKem768::generate_keypair();
         let (mut hs, auth_key) = build_reality_client_hello(
             &random,
-            client_pub.as_bytes(),
-            &ek.to_bytes(),
+            (client_pub.as_bytes(), &ek.to_bytes()),
             shared.as_bytes(),
             &short_id,
             "www.microsoft.com",
@@ -1145,7 +1142,7 @@ mod tests {
         assert_eq!(grease_id & 0x0f0f, 0x0a0a);
         assert_eq!(&hs[suites_offset + 4..suites_offset + 10], &[0x13, 1, 0x13, 2, 0x13, 3]);
         let (native, _) = build_reality_client_hello(
-            &random, client_pub.as_bytes(), &ek.to_bytes(), shared.as_bytes(), &short_id,
+            &random, (client_pub.as_bytes(), &ek.to_bytes()), shared.as_bytes(), &short_id,
             "www.microsoft.com", &["h2".to_owned()], None,
         ).unwrap();
         assert_eq!(&native[suites_offset..suites_offset + 4], &[0, 6, 0x13, 1]);

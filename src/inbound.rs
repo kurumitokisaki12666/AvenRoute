@@ -115,6 +115,7 @@ fn unix_now_ms() -> u64 {
 }
 
 pub struct ConnectionTracker {
+    pub rewrite: crate::rewrite::RewriteEngine,
     next_id: AtomicU64,
     started_at_ms: AtomicU64,
     upload_total: AtomicU64,
@@ -128,6 +129,7 @@ impl ConnectionTracker {
     pub fn new() -> Self {
         let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
+            rewrite: crate::rewrite::RewriteEngine::new(),
             next_id: AtomicU64::new(1),
             started_at_ms: AtomicU64::new(unix_now_ms()),
             upload_total: AtomicU64::new(0),
@@ -297,7 +299,7 @@ impl ConnectionTracker {
                     .collect()
             })
             .unwrap_or_default();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
         let policies_json: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
         json!({
             "startedAtMs": self.started_at_ms.load(Ordering::Relaxed),
@@ -957,7 +959,7 @@ async fn reply_socks5(
 
 enum HttpRequest {
     Connect(Target),
-    Plain { target: Target, rewritten_head: Vec<u8> },
+    Plain { target: Target, rewritten_head: Vec<u8>, url: String, head_only: bool },
 }
 
 async fn handle_http(
@@ -999,8 +1001,23 @@ async fn handle_http(
         }
         HttpRequest::Plain {
             target,
-            rewritten_head,
+            mut rewritten_head, url, head_only,
         } => {
+            if let crate::rewrite::RewriteAction::Respond { status, headers, body } =
+                tracker.rewrite.evaluate_http(&url, &mut rewritten_head)
+            {
+                let mut reply = format!("HTTP/1.1 {status} Local\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+                for (name, value) in headers {
+                    if http::HeaderValue::from_str(&value).is_err() {
+                        return reply_http(client, 502).await;
+                    }
+                    reply.push_str(&format!("{name}: {value}\r\n"));
+                }
+                reply.push_str("\r\n");
+                client.write_all(reply.as_bytes()).await?;
+                if !head_only { client.write_all(&body).await?; }
+                return client.flush().await;
+            }
             let connection = timeout(CONNECT_TIMEOUT, router.connect(&target)).await;
             let (mut upstream, outbound_name) =
                 match connection.unwrap_or_else(|elapsed| Err(elapsed.into())) {
@@ -1145,6 +1162,8 @@ async fn read_http(client: &mut Client, auth: &[AuthCredential]) -> Result<HttpR
     Ok(HttpRequest::Plain {
         target,
         rewritten_head: rewritten.into_bytes(),
+        url: format!("http://{host_port}{origin_path}"),
+        head_only: method == "HEAD",
     })
 }
 

@@ -212,11 +212,9 @@ impl Router {
     }
 
     pub fn set_mode(&self, mode: RouteMode) {
-        if let Ok(mut guard) = self.mode.write() {
-            if *guard != mode {
-                *guard = mode;
-                self.outbounds.invalidate_routes();
-            }
+        if let Ok(mut guard) = self.mode.write() && *guard != mode {
+            *guard = mode;
+            self.outbounds.invalidate_routes();
         }
     }
 

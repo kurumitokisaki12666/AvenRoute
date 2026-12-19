@@ -170,9 +170,11 @@ async fn run_flow(
     }
 }
 
+type Mailbox = (usize, mpsc::Sender<Vec<u8>>);
+
 /// Exactly one consumer per flow, including while its first route is pending.
 #[derive(Default)]
-pub(super) struct Mailboxes(HashMap<(SocketAddr, SocketAddr), (usize, mpsc::Sender<Vec<u8>>)>);
+pub(super) struct Mailboxes(HashMap<(SocketAddr, SocketAddr), Mailbox>);
 
 impl Mailboxes {
     pub(super) fn enqueue(

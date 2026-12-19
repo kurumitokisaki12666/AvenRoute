@@ -1068,11 +1068,10 @@ impl OutboundManager {
         };
         if let Some(index) = winner
             && let Ok(mut selected) = group.selected.write()
+            && *selected != group.members[index]
         {
-            if *selected != group.members[index] {
-                selected.clone_from(&group.members[index]);
-                self.invalidate_routes();
-            }
+            selected.clone_from(&group.members[index]);
+            self.invalidate_routes();
         }
     }
 

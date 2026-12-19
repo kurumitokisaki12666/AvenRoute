@@ -116,8 +116,7 @@ pub async fn run_prepared_tun(
             router,
             tracker,
             tcp,
-            mtu,
-            ipv4_only,
+            (mtu, ipv4_only),
             |cx| receive(&fd, cx, &mut buffer),
             move |raw| {
                 // Bound the queue. TCP can retransmit; UDP is best-effort.

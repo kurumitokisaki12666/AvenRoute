@@ -189,11 +189,11 @@ fn ipv4_udp_checksum(src: [u8; 4], dst: [u8; 4], udp_segment: &[u8]) -> u16 {
     sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
     sum += 17u32; // UDP protocol
     sum += udp_segment.len() as u32;
-    let mut chunks = udp_segment.chunks_exact(2);
-    for chunk in &mut chunks {
+    let (chunks, tail) = udp_segment.as_chunks::<2>();
+    for chunk in chunks {
         sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = tail.first() {
         sum += u32::from(u16::from_be_bytes([last, 0]));
     }
     while (sum >> 16) != 0 {
@@ -514,8 +514,7 @@ impl WindowsTun {
             router,
             tracker,
             tcp,
-            mtu,
-            false,
+            (mtu, false),
             |cx| packet_rx.poll_recv(cx).map(Ok),
             move |raw| send_packet(&session, &raw),
         )
@@ -858,8 +857,7 @@ async fn run_data_plane(
     router: Arc<RwLock<Arc<Router>>>,
     tracker: Arc<crate::inbound::ConnectionTracker>,
     mut tcp: tcp::TcpLayer,
-    mtu: usize,
-    ipv4_only: bool,
+    (mtu, ipv4_only): (usize, bool),
     mut receive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<io::Result<Option<Vec<u8>>>>,
     send: impl Fn(Vec<u8>) + Clone + Send + Sync + 'static,
 ) -> io::Result<()> {
@@ -1219,7 +1217,7 @@ mod tests {
         let task = tokio::spawn(async move {
             run_data_plane(TunConfig::default(), table,
                 Arc::new(crate::inbound::ConnectionTracker::new()),
-                tcp::TcpLayer::new(Ipv4Addr::new(192,0,2,1),None,1400), 1400, false,
+                tcp::TcpLayer::new(Ipv4Addr::new(192,0,2,1),None,1400), (1400, false),
                 |cx| rx.poll_recv(cx).map(Ok), move |raw| { let _ = replies.send(raw); }).await
         });
         for i in 0..16 {

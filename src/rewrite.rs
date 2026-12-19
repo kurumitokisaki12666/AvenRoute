@@ -70,6 +70,7 @@ pub struct MitmConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RewriteConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -107,8 +108,6 @@ fn default_script_type() -> String {
     "http-request".to_owned()
 }
 
-// Evaluation is not yet wired to the forwarding path. Keep it test-only.
-#[cfg(test)]
 pub enum RewriteAction {
     /// Return a synthetic HTTP response directly (302/307 redirect, 403 reject, or Map Local).
     Respond {
@@ -120,77 +119,153 @@ pub enum RewriteAction {
     Pass,
 }
 
+#[derive(Default)]
+struct Compiled {
+    config: RewriteConfig,
+    patterns: Vec<regex::Regex>,
+}
 pub struct RewriteEngine {
-    cfg: RwLock<RewriteConfig>,
+    cfg: RwLock<Compiled>,
 }
 
 impl RewriteEngine {
     pub fn new() -> Self {
         Self {
-            cfg: RwLock::new(RewriteConfig::default()),
+            cfg: RwLock::default(),
         }
     }
-
     pub fn snapshot(&self) -> Value {
         self.cfg
             .read()
             .ok()
-            .and_then(|c| serde_json::to_value(&*c).ok())
+            .and_then(|c| serde_json::to_value(&c.config).ok())
             .unwrap_or_else(|| json!({}))
     }
 
-    pub fn update(&self, next: RewriteConfig) {
-        if let Ok(mut guard) = self.cfg.write() {
-            *guard = next;
+    // Compile the complete candidate before replacing the previous policy.
+    pub fn update(&self, next: RewriteConfig) -> bool {
+        if next.mitm.enabled
+            || next.scripts.iter().any(|r| r.enabled)
+            || next.map_locals.iter().any(|r| {
+                !(200..=599).contains(&r.status)
+                    || http::HeaderValue::from_str(&r.content_type).is_err()
+            })
+            || next.url_rewrites.iter().any(|r| {
+                !matches!(r.mode.as_str(), "302" | "307" | "reject")
+                    || (r.mode != "reject"
+                        && !r.replacement.starts_with("http://")
+                        && !r.replacement.starts_with("https://"))
+                    || r.replacement.contains(['\r', '\n'])
+            })
+            || next.header_rewrites.iter().any(|r| {
+                r.scope != "request"
+                    || !matches!(r.action.as_str(), "set" | "delete")
+                    || http::header::HeaderName::from_bytes(r.header.as_bytes()).is_err()
+                    || http::HeaderValue::from_str(&r.value).is_err()
+                    || matches!(
+                        r.header.to_ascii_lowercase().as_str(),
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "connection"
+                            | "upgrade"
+                            | "trailer"
+                            | "te"
+                            | "expect"
+                            | "proxy-authorization"
+                            | "proxy-connection"
+                    )
+            })
+        {
+            return false;
         }
+        let mut patterns = Vec::new();
+        for pattern in next
+            .map_locals
+            .iter()
+            .map(|r| &r.pattern)
+            .chain(next.url_rewrites.iter().map(|r| &r.pattern))
+            .chain(next.header_rewrites.iter().map(|r| &r.pattern))
+        {
+            if patterns.len() >= 128 || pattern.trim().is_empty() || pattern.len() > 2048 {
+                return false;
+            }
+            let Ok(re) = regex::RegexBuilder::new(pattern)
+                .size_limit(256 * 1024)
+                .dfa_size_limit(128 * 1024)
+                .build()
+            else {
+                return false;
+            };
+            patterns.push(re);
+        }
+        let Ok(mut guard) = self.cfg.write() else {
+            return false;
+        };
+        *guard = Compiled {
+            config: next,
+            patterns,
+        };
+        true
     }
-
-    /// Evaluate Map Local and URL Rewrite rules against a plain HTTP request URL.
-    #[cfg(test)]
-    pub fn evaluate_http(&self, url: &str) -> RewriteAction {
-        let Ok(cfg) = self.cfg.read() else {
+    pub fn evaluate_http(&self, url: &str, head: &mut Vec<u8>) -> RewriteAction {
+        let Ok(guard) = self.cfg.read() else {
             return RewriteAction::Pass;
         };
+        let cfg = &guard.config;
         if !cfg.enabled {
             return RewriteAction::Pass;
         }
-        for rule in &cfg.map_locals {
-            if !rule.enabled || rule.pattern.trim().is_empty() {
-                continue;
-            }
-            if let Ok(re) = regex::Regex::new(&rule.pattern)
-                && re.is_match(url)
-            {
+        let mut patterns = guard.patterns.iter();
+        for (rule, re) in cfg.map_locals.iter().zip(&mut patterns) {
+            if rule.enabled && re.is_match(url) {
                 return RewriteAction::Respond {
                     status: rule.status,
-                    headers: vec![("Content-Type".to_owned(), rule.content_type.clone())],
+                    headers: vec![("Content-Type".into(), rule.content_type.clone())],
                     body: rule.body.as_bytes().to_vec(),
                 };
             }
         }
-        for rule in &cfg.url_rewrites {
-            if !rule.enabled || rule.pattern.trim().is_empty() {
-                continue;
-            }
-            if let Ok(re) = regex::Regex::new(&rule.pattern)
-                && re.is_match(url)
-            {
-                let mode = rule.mode.trim().to_ascii_lowercase();
-                if mode == "reject" {
+        for (rule, re) in cfg.url_rewrites.iter().zip(&mut patterns) {
+            if rule.enabled && re.is_match(url) {
+                if rule.mode == "reject" {
                     return RewriteAction::Respond {
                         status: 403,
-                        headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
-                        body: b"Rejected by AvenRoute URL Rewrite".to_vec(),
+                        headers: vec![("Content-Type".into(), "text/plain".into())],
+                        body: b"Rejected".to_vec(),
                     };
                 }
                 let target = re.replace(url, rule.replacement.as_str()).into_owned();
-                let status = if mode == "307" { 307 } else { 302 };
                 return RewriteAction::Respond {
-                    status,
-                    headers: vec![("Location".to_owned(), target)],
-                    body: Vec::new(),
+                    status: if rule.mode == "307" { 307 } else { 302 },
+                    headers: vec![("Location".into(), target)],
+                    body: vec![],
                 };
             }
+        }
+        for (rule, re) in cfg.header_rewrites.iter().zip(patterns) {
+            if !rule.enabled || !re.is_match(url) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(head) else {
+                continue;
+            };
+            let mut lines = text.split("\r\n");
+            let mut result = format!("{}\r\n", lines.next().unwrap_or_default());
+            for line in lines.take_while(|v| !v.is_empty()) {
+                if !line
+                    .split_once(':')
+                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case(&rule.header))
+                {
+                    result.push_str(line);
+                    result.push_str("\r\n");
+                }
+            }
+            if rule.action == "set" {
+                result.push_str(&format!("{}: {}\r\n", rule.header, rule.value));
+            }
+            result.push_str("\r\n");
+            *head = result.into_bytes();
         }
         RewriteAction::Pass
     }
@@ -202,12 +277,21 @@ fn preview_reject_response() {
     engine.update(RewriteConfig {
         enabled: true,
         url_rewrites: vec![UrlRewriteRule {
-            enabled: true, pattern: "example".into(), mode: "reject".into(), ..Default::default()
+            enabled: true,
+            pattern: "example".into(),
+            mode: "reject".into(),
+            ..Default::default()
         }],
         ..Default::default()
     });
-    let RewriteAction::Respond { status, headers, body } = engine.evaluate_http("http://example.test")
-        else { panic!("expected rejection") };
+    let RewriteAction::Respond {
+        status,
+        headers,
+        body,
+    } = engine.evaluate_http("http://example.test", &mut vec![])
+    else {
+        panic!("expected rejection")
+    };
     assert_eq!(status, 403);
     assert_eq!(headers[0].1, "text/plain");
     assert!(!body.is_empty());

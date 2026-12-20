@@ -24,6 +24,9 @@ chrome-tls = ["full", "dep:brotli-decompressor", "dep:rama-boring", "dep:rama-bo
 rquickjs = { version = "0.15", optional = true }
 
 [dependencies]
+hyper = { version="1", optional=true, features=["client","server","http1","http2"] }
+hyper-util = { version="0.1", optional=true, features=["tokio"] }
+http-body-util = { version="0.1", optional=true }
 time = { version = "0.3", optional=true }
 tokio-util = { version = "0.7", features = ["io"], optional=true }
 async-compression = {version="0.4", optional=true, features=["tokio","gzip","zlib","brotli"]}
@@ -79,9 +82,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version="0.61", optional=true, features=["Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_NetworkManagement_Dns","Win32_Networking_WinSock"] }
-hyper = { version="1", optional=true, features=["client","server","http1","http2"] }
-hyper-util = { version="0.1", optional=true, features=["tokio"] }
-http-body-util = { version="0.1", optional=true }
 wintun = { optional = true, version = "0.5" }
 
 [profile.release]

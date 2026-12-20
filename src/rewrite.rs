@@ -348,6 +348,9 @@ impl RewriteEngine {
         }
         guard.tls.clone()
     }
+    pub fn enabled(&self) -> bool {
+        self.cfg.read().is_ok_and(|state| state.config.enabled)
+    }
     pub fn evaluate_http(&self, url: &str, head: &mut Vec<u8>) -> RewriteAction {
         let Ok(guard) = self.cfg.read() else {
             return RewriteAction::Pass(vec![]);

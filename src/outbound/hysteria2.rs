@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use blake2::digest::consts::U32;
@@ -23,9 +23,14 @@ pub struct PooledHy2 {
     _endpoint: Endpoint,
 }
 
-fn hy2_pool() -> &'static Mutex<HashMap<String, Arc<PooledHy2>>> {
-    static POOL: OnceLock<Mutex<HashMap<String, Arc<PooledHy2>>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+pub(crate) struct Pool(Mutex<HashMap<[u8;32],Weak<PooledHy2>>>);
+
+pub(super) fn tun_active()->bool{
+    #[cfg(windows)]
+    {crate::egress::active()}
+    #[cfg(not(windows))]
+    {false}
 }
 
 /// Pure-Rust Hysteria2 Salamander obfuscation (8-byte salt + BLAKE2b-256 keystream XOR).
@@ -119,6 +124,17 @@ pub async fn dial_quic(
     alpn: &[String],
     dns: &DnsResolver,
 ) -> io::Result<(Endpoint, quinn::Connection)> {
+    dial_transport(server,port,sni,skip_cert_verify,alpn,dns,None).await
+}
+pub(super) async fn dial_transport(
+    server: &str,
+    port: u16,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    alpn: &[String],
+    dns: &DnsResolver,
+    obfs: Option<&str>,
+) -> io::Result<(Endpoint, quinn::Connection)> {
     let addrs = dns.resolve(server, port).await?;
     let remote = *addrs.first().ok_or_else(|| {
         io::Error::new(
@@ -144,7 +160,7 @@ pub async fn dial_quic(
     transport.datagram_receive_buffer_size(Some(4 * unit as usize));
     transport.datagram_send_buffer_size(4 * unit as usize);
     transport.initial_mtu(1200);
-    transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    transport.mtu_discovery_config(obfs.is_none().then(quinn::MtuDiscoveryConfig::default));
     client_cfg.transport_config(Arc::new(transport));
 
     let bind_addr = if remote.is_ipv4() {
@@ -152,7 +168,7 @@ pub async fn dial_quic(
     } else {
         "[::]:0"
     };
-    let mut endpoint = crate::egress::quic(bind_addr.parse().unwrap(),remote)?;
+    let mut endpoint = crate::egress::quic(bind_addr.parse().unwrap(),remote,obfs)?;
     endpoint.set_default_client_config(client_cfg);
 
     let server_name = sni.unwrap_or(server);
@@ -176,28 +192,31 @@ pub async fn dial_quic(
 }
 
 pub fn pick_hy2_port(port: u16, ports: Option<&str>) -> u16 {
-    if port > 0 {
-        return port;
+    let Some(raw)=ports else{return if port==0 {443}else{port}};
+    let parts:Vec<_>=raw.split(',').filter_map(port_range).collect();
+    if parts.is_empty(){return port}
+    use rand::Rng;
+    let mut rng=rand::thread_rng();
+    let (lo,hi)=parts[rng.gen_range(0..parts.len())];
+    rng.gen_range(lo..=hi)
+}
+
+fn port_range(s:&str)->Option<(u16,u16)>{
+    let (a,b)=s.split_once(['-',':']).unwrap_or((s,s));
+    let a=a.trim().parse::<u16>().ok()?;
+    let b=b.trim().parse::<u16>().ok()?;
+    (a>0 && b>=a).then_some((a,b))
+}
+
+pub(crate) fn validate(cfg:&crate::config::ProxyConfig)->io::Result<()>{
+    if cfg.ports.as_deref().is_some_and(|s|s.len()>4096 || s.split(',').any(|x|port_range(x).is_none())){
+        return Err(io::Error::other("invalid hysteria2 ports range"));
     }
-    if let Some(raw) = ports {
-        for part in raw.split(',') {
-            let p = part.trim();
-            if let Some((start, end)) = p.split_once('-')
-                && let (Ok(s), Ok(e)) = (start.trim().parse::<u16>(), end.trim().parse::<u16>())
-                && s > 0
-                && e >= s
-            {
-                let span = u32::from(e - s) + 1;
-                return s + (rand::random::<u32>() % span) as u16;
-            }
-            if let Ok(single) = p.parse::<u16>()
-                && single > 0
-            {
-                return single;
-            }
-        }
+    match (cfg.obfs.as_deref(),cfg.obfs_password.as_deref()){
+        (None,None)=>Ok(()),
+        (Some("salamander"),Some(k)) if !k.is_empty()=>Ok(()),
+        _=>Err(io::Error::other("invalid hysteria2 obfs or missing obfs-password")),
     }
-    443
 }
 
 #[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
@@ -205,6 +224,7 @@ pub async fn connect_hysteria2(
     server: &str,
     port: u16,
     ports: Option<&str>,
+    obfs: Option<&str>,
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
@@ -213,23 +233,19 @@ pub async fn connect_hysteria2(
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
     let actual_port = pick_hy2_port(port, ports);
-    let mut pw_hash = Blake2b256::new();
-    pw_hash.update(password.as_bytes());
-    let pw_fp: [u8; 32] = pw_hash.finalize().into();
-    let pool_key = format!(
-        "{server}:{actual_port}:{}:{}:{}:{:02x?}",
-        sni.unwrap_or(server),
-        skip_cert_verify,
-        alpn.join(","),
-        &pw_fp[..8],
-    );
-
-    // Try reusing an existing authenticated QUIC connection from the pool
-    let cached = hy2_pool()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&pool_key).cloned())
-        .filter(|entry| entry.conn.close_reason().is_none());
+    // Scope reuse to the current resolver, route and authenticated transport.
+    let mut hash=Blake2b256::new();
+    for field in [server,sni.unwrap_or(server),password,obfs.unwrap_or("")].into_iter().chain(alpn.iter().map(String::as_str)){
+        hash.update(field.len().to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update(actual_port.to_be_bytes());
+    hash.update([skip_cert_verify as u8,tun_active() as u8]);
+    let pool_key:[u8;32]=hash.finalize().into();
+    let cached=dns.hy2_tcp.0.lock().ok().and_then(|mut map|{
+        map.retain(|_,v|v.strong_count()>0);
+        map.get(&pool_key).and_then(Weak::upgrade)
+    }).filter(|entry|entry.conn.close_reason().is_none());
 
     let pooled = if let Some(entry) = cached {
         entry
@@ -239,13 +255,14 @@ pub async fn connect_hysteria2(
         } else {
             alpn.to_vec()
         };
-        let (endpoint, conn) = dial_quic(
+        let (endpoint, conn) = dial_transport(
             server,
             actual_port,
             sni,
             skip_cert_verify,
             &effective_alpn,
             dns,
+            obfs,
         )
         .await?;
 
@@ -274,8 +291,8 @@ pub async fn connect_hysteria2(
             _ctrl_send: ctrl_send,
             _endpoint: endpoint,
         });
-        if let Ok(mut map) = hy2_pool().lock() {
-            map.insert(pool_key.clone(), Arc::clone(&entry));
+        if let Ok(mut map) = dns.hy2_tcp.0.lock() && map.len()<16 {
+            map.insert(pool_key, Arc::downgrade(&entry));
         }
         entry
     };
@@ -284,7 +301,7 @@ pub async fn connect_hysteria2(
     let (mut send, mut recv) = match pooled.conn.open_bi().await {
         Ok(pair) => pair,
         Err(e) => {
-            if let Ok(mut map) = hy2_pool().lock() {
+            if let Ok(mut map) = dns.hy2_tcp.0.lock() && map.get(&pool_key).is_some_and(|v|v.ptr_eq(&Arc::downgrade(&pooled))) {
                 map.remove(&pool_key);
             }
             return Err(io::Error::other(
@@ -537,4 +554,55 @@ mod tests {
         let plain = salamander_deobfuscate(b"salamander-key", &obfs).unwrap();
         assert_eq!(plain, b"quic-pkt");
     }
+}
+
+#[test]
+fn ports_override_fallback(){
+    assert_eq!(pick_hy2_port(443, Some("8443-8443")),8443);
+    assert_eq!(pick_hy2_port(7443,None),7443);
+    for invalid in ["0","-1","10:2","70000",""]{assert!(port_range(invalid).is_none())}
+}
+
+pub(crate) struct Salamander {
+    inner:Arc<dyn quinn::AsyncUdpSocket>,
+    key:Vec<u8>,
+    receive:Mutex<Vec<u8>>,
+}
+impl Salamander{
+    pub(crate) fn new(inner:Arc<dyn quinn::AsyncUdpSocket>,password:&str)->Self{
+        Self{inner,key:password.as_bytes().to_vec(),receive:Mutex::new(vec![0;65535])}
+    }
+}
+impl std::fmt::Debug for Salamander{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Salamander")}
+}
+impl quinn::AsyncUdpSocket for Salamander{
+ fn create_io_poller(self:Arc<Self>)->Pin<Box<dyn quinn::UdpPoller>>{
+    self.inner.clone().create_io_poller()
+ }
+ fn local_addr(&self)->io::Result<std::net::SocketAddr>{self.inner.local_addr()}
+ fn try_send(&self,t:&quinn::udp::Transmit<'_>)->io::Result<()>{
+    let data=salamander_obfuscate(&self.key,&rand::random(),t.contents);
+    self.inner.try_send(&quinn::udp::Transmit{contents:&data,segment_size:None,..*t})
+ }
+ fn poll_recv(&self,cx:&mut Context<'_>,bufs:&mut [std::io::IoSliceMut<'_>],meta:&mut [quinn::udp::RecvMeta])->Poll<io::Result<usize>>{
+    let mut data=self.receive.lock().map_err(|_|io::Error::other("QUIC receive buffer unavailable"))?;
+    let mut m=[quinn::udp::RecvMeta::default()];
+    let n=std::task::ready!(self.inner.poll_recv(cx,&mut [std::io::IoSliceMut::new(&mut data)],&mut m))?;
+    let mut count=0;
+    if n>0{
+        for packet in data[..m[0].len].chunks(m[0].stride.max(1)){
+            if count>=bufs.len().min(meta.len()){break}
+            if let Some(plain)=salamander_deobfuscate(&self.key,packet)
+                && !plain.is_empty() && plain.len()<=bufs[count].len(){
+                bufs[count][..plain.len()].copy_from_slice(&plain);
+                meta[count]=m[0];
+                meta[count].len=plain.len();
+                meta[count].stride=plain.len();
+                count+=1;
+            }
+        }
+    }
+    if count==0{cx.waker().wake_by_ref();Poll::Pending}else{Poll::Ready(Ok(count))}
+ }
 }

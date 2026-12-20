@@ -400,6 +400,15 @@ fn execute(
     response: bool,
     body: Option<&str>,
 ) -> Option<String> {
+    let run = || execute_inner(source, token, response, body);
+    if tokio::runtime::Handle::try_current().is_ok_and(|r| r.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    }
+}
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn execute_inner(source: &str, token: Option<&str>, response: bool, body: Option<&str>) -> Option<String> {
     use rquickjs::{Context, Function, Runtime};
     use std::time::{Duration, Instant};
     static LIMITER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);

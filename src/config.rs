@@ -991,6 +991,10 @@ impl AppConfig {
         let known = |name: &str| names.contains_key(name) || name.eq_ignore_ascii_case("PASS")
             || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
         for proxy in &self.proxies {
+            #[cfg(feature="full")]
+            if matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2"){
+                crate::outbound::hysteria2::validate(proxy)?;
+            }
             if self.strict_routing && (proxy.server.trim().is_empty() || proxy.port == 0) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
             }

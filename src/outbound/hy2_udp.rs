@@ -24,6 +24,7 @@ struct Key(
     Option<String>,
     bool,
     Vec<String>,
+    Option<String>,bool,
 );
 type Slot = Arc<tokio::sync::Mutex<Weak<Link>>>;
 #[derive(Default)]
@@ -63,13 +64,14 @@ async fn connect(cfg: &ProxyConfig, password: &str, dns: &DnsResolver) -> io::Re
     } else {
         &cfg.alpn
     };
-    let (endpoint, conn) = hysteria2::dial_quic(
+    let (endpoint, conn) = hysteria2::dial_transport(
         &cfg.server,
         port,
         cfg.sni.as_deref(),
         cfg.skip_cert_verify,
         alpn,
         dns,
+        cfg.obfs_password.as_deref(),
     )
     .await?;
     let mut control = conn.open_uni().await.map_err(io::Error::other)?;
@@ -121,6 +123,7 @@ impl Session {
             cfg.sni.clone(),
             cfg.skip_cert_verify,
             cfg.alpn.clone(),
+            cfg.obfs_password.clone(),hysteria2::tun_active(),
         );
         let slot = {
             let mut slots = dns

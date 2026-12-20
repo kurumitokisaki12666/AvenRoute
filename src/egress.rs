@@ -255,7 +255,7 @@ pub async fn any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     }
     Err(last)
 }
-pub fn quic(local: SocketAddr, remote: SocketAddr) -> io::Result<quinn::Endpoint> {
+pub fn quic(local: SocketAddr, remote: SocketAddr, obfs:Option<&str>) -> io::Result<quinn::Endpoint> {
     let socket = std::net::UdpSocket::bind(local)?;
     bind(&socket, remote)?;
     #[cfg(unix)]
@@ -264,6 +264,13 @@ pub fn quic(local: SocketAddr, remote: SocketAddr) -> io::Result<quinn::Endpoint
         set_udp_buffers_raw(socket.as_raw_fd());
     }
     socket.set_nonblocking(true)?;
+    if let Some(password)=obfs {
+        use quinn::Runtime;
+        let runtime=std::sync::Arc::new(quinn::TokioRuntime);
+        let sock=runtime.wrap_udp_socket(socket)?;
+        let wrapper=crate::outbound::hysteria2::Salamander::new(sock,password);
+        return quinn::Endpoint::new_with_abstract_socket(Default::default(),None,std::sync::Arc::new(wrapper),runtime);
+    }
     quinn::Endpoint::new(
         Default::default(),
         None,

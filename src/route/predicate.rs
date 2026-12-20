@@ -47,7 +47,10 @@ impl Sites {
                 providers.insert(name.to_ascii_lowercase(), DomainSet::from_provider(rules));
             }
         }
-        let fallback = GeoSite::load(&dir.join("geosite.dat")).ok();
+        let fallback = GeoSite::load(&dir.join("geosite.dat")).ok().or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            GeoSite::load(&exe.parent()?.join("geosite.dat")).ok()
+        });
         Self {
             cache: Default::default(),
             explicit,

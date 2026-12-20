@@ -197,6 +197,7 @@ impl FakeIpPool {
 }
 
 pub struct DnsResolver {
+    pub(crate) hy2_tcp: crate::outbound::hysteria2::Pool,
     pub(crate) hy2_udp: crate::outbound::hy2_udp::Pool,
     enabled: bool,
     listen: Option<SocketAddr>,
@@ -414,6 +415,7 @@ impl DnsResolver {
             slow_families: race::SlowFamilies::default(),
             fake_range,
             fake_ip: fake_range.map(|net| Arc::new(RwLock::new(FakeIpPool::new(net)))),
+            hy2_tcp: Default::default(),
             hy2_udp: Default::default(),
             fake_filters: config
                 .fake_ip_filter

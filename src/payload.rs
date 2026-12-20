@@ -21,6 +21,7 @@ type Body = UnsyncBoxBody<Bytes, io::Error>;
 type Reader = Pin<Box<dyn AsyncRead + Send>>;
 pub const MAX_TEXT: usize = 1024 * 1024;
 const RECORD: usize = 128 * 1024;
+static STREAM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -66,7 +67,12 @@ async fn change(
     {
         return Err(invalid());
     }
-    let permit = SLOTS
+    let streaming = stream_mode == Some(true)
+        || matches!(
+            mime.as_str(),
+            "text/event-stream" | "application/x-ndjson" | "application/ndjson"
+        );
+    let permit = if streaming { &STREAM_SLOTS } else { &SLOTS }
         .try_acquire()
         .map_err(|_| io::Error::other("rewrite busy"))?;
     let coding = headers
@@ -99,11 +105,7 @@ async fn change(
     ] {
         headers.remove(name);
     }
-    if stream_mode == Some(true)
-        || matches!(
-            mime.as_str(),
-            "text/event-stream" | "application/x-ndjson" | "application/ndjson"
-        )
+    if streaming
     {
         // Demand-driven reads. Preserve CRLF and blank event separators. No vector of previous records.
         headers.remove("content-encoding");

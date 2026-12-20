@@ -777,6 +777,7 @@ impl OutboundManager {
                     &cfg.server,
                     cfg.port,
                     cfg.ports.as_deref(),
+                    cfg.obfs_password.as_deref(),
                     password,
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,

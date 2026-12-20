@@ -109,7 +109,7 @@ impl DoqServer {
                 "[::]:0"
             };
             let attempt = async {
-                let mut endpoint = crate::egress::quic(bind.parse().unwrap(),remote)?;
+                let mut endpoint = crate::egress::quic(bind.parse().unwrap(),remote,None)?;
                 endpoint.set_default_client_config(config.clone());
                 let connection = endpoint
                     .connect(remote, &self.server.host)

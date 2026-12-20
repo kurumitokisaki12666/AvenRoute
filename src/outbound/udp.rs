@@ -1,3 +1,5 @@
+#[path="ss_datagram.rs"]
+mod ss_datagram;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -75,7 +77,7 @@ pub async fn run_udp_session(
             crate::egress::tune_udp(&sock);
             sock.connect(remote).await?;
 
-            let master = evp_key(password.as_bytes(), cipher.key_len());
+            let mut state = ss_datagram::Session::new(cipher,password)?;
             let mut buf = vec![0u8; 65_535];
             let idle = tokio::time::sleep(UDP_SESSION_IDLE);
             tokio::pin!(idle);
@@ -85,7 +87,7 @@ pub async fn run_udp_session(
                     pkt = rx.recv() => {
                         let Some(payload) = pkt else { break };
                         on_send(payload.len());
-                        let sealed = seal_ss_with_key(cipher, &master, &target, &payload)?;
+                        let sealed = state.send(&target,&payload)?;
                         if sealed.len() > 65507 { continue; }
                         if !matches!(timeout(Duration::from_secs(4), sock.send(&sealed)).await, Ok(Ok(_))) {
                             break;
@@ -95,7 +97,7 @@ pub async fn run_udp_session(
                     res = sock.recv(&mut buf) => {
                         let Ok(n) = res else { break };
                         idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
-                        if let Ok(plain) = open_ss_with_key(cipher, &master, &buf[..n])
+                        if let Ok(plain) = state.recv(&buf[..n])
                             && !on_reply(&plain) { break; }
                     }
                 }
@@ -443,6 +445,7 @@ fn cipher_key_len(cipher: SsCipher) -> usize {
     cipher.key_len()
 }
 
+#[cfg(test)]
 pub fn seal_ss_udp_packet(
     cipher: SsCipher,
     password: &str,
@@ -488,6 +491,7 @@ fn seal_ss_with_key(cipher: SsCipher, master: &[u8], target: &Target, payload: &
     Ok(pkt)
 }
 
+#[cfg(test)]
 pub fn open_ss_udp_packet(cipher: SsCipher, password: &str, packet: &[u8]) -> io::Result<Vec<u8>> {
     let key_len = cipher_key_len(cipher);
     open_ss_with_key(cipher, &evp_key(password.as_bytes(), key_len), packet)
@@ -584,7 +588,8 @@ async fn exchange_ss_udp(
     crate::egress::bind(&sock,remote)?;
     sock.connect(remote).await?;
 
-    let pkt = seal_ss_udp_packet(cipher, password, target, payload)?;
+    let mut state=ss_datagram::Session::new(cipher,password)?;
+    let pkt=state.send(target,payload)?;
     timeout(UDP_PROXY_TIMEOUT, sock.send(&pkt))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SS UDP send timeout"))??;
@@ -593,7 +598,7 @@ async fn exchange_ss_udp(
     let n = timeout(UDP_PROXY_TIMEOUT, sock.recv(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SS UDP recv timeout"))??;
-    open_ss_udp_packet(cipher, password, &resp[..n])
+    state.recv(&resp[..n])
 }
 
 // --- SOCKS5 UDP-over-Proxy ---

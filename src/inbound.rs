@@ -172,8 +172,8 @@ impl ConnectionTracker {
                     .filter_map(|c| {
                         let cur_up = c.upload.load(Ordering::Relaxed);
                         let cur_down = c.download.load(Ordering::Relaxed);
-                        let prev_up = c.flushed_up.swap(cur_up, Ordering::Relaxed);
-                        let prev_down = c.flushed_down.swap(cur_down, Ordering::Relaxed);
+                        let prev_up = c.flushed_up.fetch_max(cur_up, Ordering::Relaxed);
+                        let prev_down = c.flushed_down.fetch_max(cur_down, Ordering::Relaxed);
                         let du = cur_up.saturating_sub(prev_up);
                         let dd = cur_down.saturating_sub(prev_down);
                         if du > 0 || dd > 0 {
@@ -237,8 +237,8 @@ impl ConnectionTracker {
         if let Some(c) = removed {
             let cur_up = c.upload.load(Ordering::Relaxed);
             let cur_down = c.download.load(Ordering::Relaxed);
-            let prev_up = c.flushed_up.swap(cur_up, Ordering::Relaxed);
-            let prev_down = c.flushed_down.swap(cur_down, Ordering::Relaxed);
+            let prev_up = c.flushed_up.fetch_max(cur_up, Ordering::Relaxed);
+            let prev_down = c.flushed_down.fetch_max(cur_down, Ordering::Relaxed);
             let du = cur_up.saturating_sub(prev_up);
             let dd = cur_down.saturating_sub(prev_down);
             if du > 0 || dd > 0 {
@@ -573,14 +573,17 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     let (id, mut cancel, conn_up, conn_down) = tracker.register(target, outbound, "tcp");
+    struct Registration<'a>(&'a ConnectionTracker,u64);
+    impl Drop for Registration<'_>{
+        fn drop(&mut self){self.0.unregister(self.1)}
+    }
+    let _registration=Registration(tracker,id);
     let mut up = RelayDirection::with_counters(conn_up, &tracker.upload_total);
     let mut down = RelayDirection::with_counters(conn_down, &tracker.download_total);
-    let result = tokio::select! {
+    tokio::select! {
         r = relay_io(client, upstream, &mut up, &mut down) => r.map(|_| ()),
         _ = cancel.changed() => Ok(()),
-    };
-    tracker.unregister(id);
-    result
+    }
 }
 
 pub async fn handle(
@@ -1055,6 +1058,22 @@ async fn handle_http(
                     result=crate::payload::exchange(&mut client,upstream,rewritten_head,hooks)=>result,
                     timeout=crate::payload::idle(rx)=>timeout,
                 };
+            }
+            // A raw relay cannot apply HTTP rules to the next request. Re-enter
+            // the proxy parser on a fresh connection when rewriting is active.
+            if tracker.rewrite.enabled() {
+                let mut lines = rewritten_head.split(|b| *b == b'\n');
+                let mut head = lines.next().unwrap_or_default().to_vec();
+                head.push(b'\n');
+                for line in lines {
+                    if line == b"\r" || line.is_empty() { break; }
+                    if !line.split(|b| *b == b':').next().is_some_and(|k| k.eq_ignore_ascii_case(b"connection")) {
+                        head.extend_from_slice(line);
+                        head.push(b'\n');
+                    }
+                }
+                head.extend_from_slice(b"Connection: close\r\n\r\n");
+                rewritten_head = head;
             }
             upstream.write_all(&rewritten_head).await?;
             if !hooks.is_empty() {

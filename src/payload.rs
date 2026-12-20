@@ -137,7 +137,7 @@ async fn change(
                     line.truncate(n - ending.len());
                     let mut text = String::from_utf8(line).map_err(|_| invalid())?;
                     if !text.is_empty() {
-                        text = hooks::body(&ops, response, &token, text).ok_or_else(invalid)?;
+                        text = hooks::blocking(move||hooks::body(&ops,response,&token,text)).await?.ok_or_else(invalid)?;
                     }
                     text.push_str(ending);
                     if text.len() > RECORD {
@@ -158,7 +158,8 @@ async fn change(
         return Err(invalid());
     }
     let text = String::from_utf8(bytes).map_err(|_| invalid())?;
-    let out = hooks::body(ops, response, &token, text)
+    let owned=ops.to_vec();
+    let out = hooks::blocking(move||hooks::body(&owned,response,&token,text)).await?
         .ok_or_else(invalid)?
         .into_bytes();
     let mut encoded = Vec::new();
@@ -301,7 +302,7 @@ impl Origin {
                 }
                 let url = format!("https://{authority}{path}");
                 let mut head = as_head(&format!("{method} {path} HTTP/1.1"), &parts.headers);
-                let ops = match engine.evaluate_http(&url, &mut head) {
+                let ops = match hooks::request(engine.clone(),url.clone(),&mut head).await? {
                     RewriteAction::Respond {
                         status,
                         headers,
@@ -350,7 +351,9 @@ impl Origin {
         let token = meta.status.as_str().to_string();
         clean(&mut meta.headers)?;
         let mut head = as_head(&format!("HTTP/1.1 {token} Response"), &meta.headers);
-        if !hooks::apply(&mut head, &ops, true) {
+        let copy=ops.clone();
+        let (ok,head)=hooks::blocking(move|| (hooks::apply(&mut head,&copy,true),head)).await?;
+        if !ok {
             return Err(invalid());
         }
         meta.headers = parse_head(&head)?;

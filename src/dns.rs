@@ -357,11 +357,10 @@ impl DnsResolver {
                         .and_then(|set| cache_policy_set(&mut loaded_sets, key, set))
                 } else if let Some(selector) = key.strip_prefix("geosite:") {
                     let database = geosite.get_or_insert_with(|| {
-                        let Some(path) = config.geosite_path.as_deref() else {
-                            warnings.push("geosite selectors require dns.geosite-path".to_owned());
-                            return None;
-                        };
-                        let path = base.unwrap_or_else(|| Path::new(".")).join(path);
+                        let dir=base.unwrap_or_else(||Path::new("."));
+                        let path=if let Some(path)=config.geosite_path.as_deref(){dir.join(path)}
+                        else if dir.join("geosite.dat").is_file(){dir.join("geosite.dat")}
+                        else {std::env::current_exe().ok()?.parent()?.join("geosite.dat")};
                         match GeoSite::load(&path) {
                             Ok(database) => Some(database),
                             Err(error) => {

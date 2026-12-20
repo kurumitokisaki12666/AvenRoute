@@ -34,6 +34,7 @@ pub enum Inbound {
 
 #[derive(Clone)]
 struct ActiveConn {
+    _stop: tokio::sync::watch::Sender<u64>,
     id: u64,
     host: String,
     port: u16,
@@ -212,11 +213,11 @@ impl ConnectionTracker {
             policies.entry(outbound.to_owned()).or_default().connections += 1;
         }
         if let Ok(mut map) = self.active.write() {
-            let cancel = self.cancel_tx.subscribe();
+            let (_stop,cancel) = tokio::sync::watch::channel(0);
             map.insert(
                 id,
                 ActiveConn {
-                    id,
+                    _stop, id,
                     host: target.host_str(),
                     port: target.port(),
                     outbound: outbound.to_owned(),
@@ -253,6 +254,9 @@ impl ConnectionTracker {
         }
     }
 
+    pub fn close_one(&self,id:u64)->bool {
+        self.active.read().is_ok_and(|map| map.get(&id).is_some_and(|c|c._stop.send(1).is_ok()))
+    }
     pub fn clear_active(&self) {
         self.flush_active_into_policies();
         if let Ok(mut map) = self.active.write() {
@@ -1017,7 +1021,11 @@ async fn handle_http(
             target,
             mut rewritten_head, url, head_only,
         } => {
-            let hooks = match tracker.rewrite.evaluate_http(&url, &mut rewritten_head) {
+            let enabled=tracker.rewrite.enabled();
+            let action=if enabled {
+                crate::hooks::request(tracker.rewrite.clone(),url,&mut rewritten_head).await?
+            }else{crate::rewrite::RewriteAction::Pass(vec![])};
+            let hooks = match action {
                 crate::rewrite::RewriteAction::Pass(hooks) => hooks,
                 crate::rewrite::RewriteAction::Respond { status, headers, body } => {
                 let mut reply = format!("HTTP/1.1 {status} Local\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
@@ -1061,23 +1069,11 @@ async fn handle_http(
             }
             // A raw relay cannot apply HTTP rules to the next request. Re-enter
             // the proxy parser on a fresh connection when rewriting is active.
-            if tracker.rewrite.enabled() {
-                let mut lines = rewritten_head.split(|b| *b == b'\n');
-                let mut head = lines.next().unwrap_or_default().to_vec();
-                head.push(b'\n');
-                for line in lines {
-                    if line == b"\r" || line.is_empty() { break; }
-                    if !line.split(|b| *b == b':').next().is_some_and(|k| k.eq_ignore_ascii_case(b"connection")) {
-                        head.extend_from_slice(line);
-                        head.push(b'\n');
-                    }
-                }
-                head.extend_from_slice(b"Connection: close\r\n\r\n");
-                rewritten_head = head;
-            }
+            let close=enabled && !is_upgrade(&rewritten_head);
+            if close { crate::hooks::force_close(&mut rewritten_head); }
             upstream.write_all(&rewritten_head).await?;
-            if !hooks.is_empty() {
-                let mut filtered = crate::hooks::Filter::new(upstream, hooks);
+            if close || !hooks.is_empty() {
+                let mut filtered = crate::hooks::Filter::new(upstream, hooks,close);
                 return tracked_relay(client, &mut filtered, tracker, &target, &outbound_name).await;
             }
 
@@ -1151,7 +1147,9 @@ async fn read_http(client: &mut Client, auth: &[AuthCredential]) -> Result<HttpR
     }
 
     // Plain HTTP proxy request: e.g., GET http://example.com:8080/path HTTP/1.1
-    let (host_port, origin_path) = if let Some(rest) = raw_path.strip_prefix("http://") {
+    let (host_port, origin_path) = if let Some(rest) = raw_path.strip_prefix("http://").or_else(||{
+        if is_upgrade(&request){ raw_path.strip_prefix("ws://") }else{ None }
+    }) {
         match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
@@ -1437,4 +1435,22 @@ mod relay_tests {
             .await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
+}
+
+fn is_upgrade(head:&[u8])->bool {
+    let mut upgrade=false;
+    let mut connection=false;
+    for line in head.split(|b|*b==b'\n').skip(1) {
+        let Some(i)=line.iter().position(|b|*b==b':') else{continue};
+        let value=line[i+1..].trim_ascii();
+        upgrade|=line[..i].eq_ignore_ascii_case(b"upgrade") && !value.is_empty();
+        connection|=line[..i].eq_ignore_ascii_case(b"connection") &&
+            value.split(|b|*b==b',').any(|v|v.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+    }
+    upgrade && connection
+}
+#[test]
+fn upgrade_needs_both_headers(){
+    assert!(is_upgrade(b"GET / HTTP/1.1\r\nConnection: keep-alive, UpGrade\r\nUpgrade: websocket\r\n\r\n"));
+    assert!(!is_upgrade(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"));
 }

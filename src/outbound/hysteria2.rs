@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use blake2::digest::consts::U32;
@@ -24,7 +24,41 @@ pub struct PooledHy2 {
 }
 
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<HashMap<[u8;32],Weak<PooledHy2>>>);
+pub(crate) struct Pool(Mutex<HashMap<[u8;32], Arc<Slot>>>);
+type Slot = tokio::sync::Mutex<Option<Arc<PooledHy2>>>;
+impl Drop for PooledHy2 {
+    fn drop(&mut self) { self.conn.close(0u32.into(), b""); }
+}
+impl Pool {
+    fn slot(&self, key: [u8;32]) -> Arc<Slot> {
+        let mut map = self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(slot) = map.get(&key) { return slot.clone(); }
+        map.retain(|_, slot| Arc::strong_count(slot)>1 || slot.try_lock().map_or(true,|v|v.is_some()));
+        let slot = Arc::new(Slot::new(None));
+        if map.len()<16 { map.insert(key,slot.clone()); }
+        slot
+    }
+}
+// One reaper per established transport. Keep no strong reference while asleep.
+fn reap_idle(slot: &Arc<Slot>, entry:&Arc<PooledHy2>) {
+    let slot=Arc::downgrade(slot);
+    let entry=Arc::downgrade(entry);
+    tokio::spawn(async move {
+        let mut idle=0;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Some(slot)=slot.upgrade() else {return};
+            let mut guard=slot.lock().await;
+            let Some(current)=guard.as_ref() else {return};
+            if !entry.ptr_eq(&Arc::downgrade(current)){return}
+            if Arc::strong_count(current)>1 {idle=0} else {idle+=1}
+            if idle>=15 || current.conn.close_reason().is_some() {
+                *guard=None;
+                return
+            }
+        }
+    });
+}
 
 pub(super) fn tun_active()->bool{
     #[cfg(windows)]
@@ -149,7 +183,7 @@ pub(super) async fn dial_transport(
     })?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+    transport.keep_alive_interval(None);
     if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
@@ -232,24 +266,26 @@ pub async fn connect_hysteria2(
     target: &Target,
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
-    let actual_port = pick_hy2_port(port, ports);
     // Scope reuse to the current resolver, route and authenticated transport.
     let mut hash=Blake2b256::new();
     for field in [server,sni.unwrap_or(server),password,obfs.unwrap_or("")].into_iter().chain(alpn.iter().map(String::as_str)){
         hash.update(field.len().to_be_bytes());
         hash.update(field.as_bytes());
     }
-    hash.update(actual_port.to_be_bytes());
+    if let Some(ranges)=ports {
+        let mut ranges:Vec<_>=ranges.split(',').filter_map(port_range).collect();
+        ranges.sort_unstable();
+        ranges.dedup();
+        for (lo,hi) in ranges { hash.update(lo.to_be_bytes());hash.update(hi.to_be_bytes()); }
+    } else { hash.update(port.to_be_bytes()); }
     hash.update([skip_cert_verify as u8,tun_active() as u8]);
     let pool_key:[u8;32]=hash.finalize().into();
-    let cached=dns.hy2_tcp.0.lock().ok().and_then(|mut map|{
-        map.retain(|_,v|v.strong_count()>0);
-        map.get(&pool_key).and_then(Weak::upgrade)
-    }).filter(|entry|entry.conn.close_reason().is_none());
-
-    let pooled = if let Some(entry) = cached {
-        entry
+    let slot=dns.hy2_tcp.slot(pool_key);
+    let mut guard=slot.lock().await;
+    let pooled = if let Some(entry) = guard.as_ref().filter(|e| e.conn.close_reason().is_none()) {
+        entry.clone()
     } else {
+        let actual_port = pick_hy2_port(port, ports);
         let effective_alpn = if alpn.is_empty() {
             vec!["h3".to_owned()]
         } else {
@@ -291,19 +327,17 @@ pub async fn connect_hysteria2(
             _ctrl_send: ctrl_send,
             _endpoint: endpoint,
         });
-        if let Ok(mut map) = dns.hy2_tcp.0.lock() && map.len()<16 {
-            map.insert(pool_key, Arc::downgrade(&entry));
-        }
+        *guard=Some(entry.clone());
+        reap_idle(&slot,&entry);
         entry
     };
-
+    drop(guard);
     // 3. Open TCP request bidirectional stream on pooled QUIC connection
     let (mut send, mut recv) = match pooled.conn.open_bi().await {
         Ok(pair) => pair,
         Err(e) => {
-            if let Ok(mut map) = dns.hy2_tcp.0.lock() && map.get(&pool_key).is_some_and(|v|v.ptr_eq(&Arc::downgrade(&pooled))) {
-                map.remove(&pool_key);
-            }
+            let mut guard=slot.lock().await;
+            if guard.as_ref().is_some_and(|current|Arc::ptr_eq(current,&pooled)) { *guard=None; }
             return Err(io::Error::other(
                 format!("Hysteria2 TCP stream: {e}"),
             ));

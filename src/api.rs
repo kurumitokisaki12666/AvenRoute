@@ -435,6 +435,11 @@ async fn handle_client(
                 let snap = state.tracker.snapshot();
                 write_json(&mut stream, 200, &snap).await
             }
+            ("DELETE", p) if p.starts_with("/connections/") => {
+                if p[13..].parse().is_ok_and(|id|state.tracker.close_one(id)){
+                    write_empty(&mut stream,204).await
+                }else{write_json(&mut stream,404,&json!({"message":"connection not found"})).await}
+            }
             ("DELETE", "/connections") => {
                 state.tracker.clear_active();
                 write_empty(&mut stream, 204).await

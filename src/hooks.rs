@@ -250,9 +250,37 @@ pub fn run(programs: &[Program], url: &str, head: &mut Vec<u8>) -> RewriteAction
     RewriteAction::Pass(reply)
 }
 
+pub(crate) fn force_close(head:&mut Vec<u8>){
+    let mut out=Vec::with_capacity(head.len()+20);
+    for line in head.split(|b| *b==b'\n') {
+        if line.trim_ascii().is_empty(){break}
+        if !line.split(|b|*b==b':').next().is_some_and(|k| k.eq_ignore_ascii_case(b"connection")) {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    *head=out;
+}
+pub(crate) async fn blocking<T:Send+'static>(f:impl FnOnce()->T+Send+'static)->io::Result<T>{
+    static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
+    let permit=tokio::time::timeout(std::time::Duration::from_millis(500),SLOTS.acquire()).await
+        .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"rewrite queue busy"))?
+        .map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move||{let _permit=permit;f()}).await.map_err(io::Error::other)
+}
+pub(crate) async fn request(engine:crate::rewrite::RewriteEngine,url:String,head:&mut Vec<u8>)->io::Result<RewriteAction>{
+    let mut h=std::mem::take(head);
+    let (action,new)=blocking(move|| (engine.evaluate_http(&url,&mut h),h)).await?;
+    *head=new;
+    Ok(action)
+}
+type HeaderJob=Pin<Box<dyn std::future::Future<Output=io::Result<Vec<u8>>>+Send>>;
 /// Delay only the first final response header. Interim messages (100 Continue)
 /// are released immediately so a client can send its body.
 pub struct Filter<T> {
+    job:Option<HeaderJob>,
+    close:bool,
     inner: T,
     ops: Vec<Op>,
     pending: Vec<u8>,
@@ -261,10 +289,11 @@ pub struct Filter<T> {
     done: bool,
 }
 impl<T> Filter<T> {
-    pub fn new(inner: T, ops: Vec<Op>) -> Self {
+    pub fn new(inner: T, ops: Vec<Op>,close:bool) -> Self {
         Self {
             inner,
             ops,
+            job:None,close,
             pending: vec![],
             offset: 0,
             ready: 0,
@@ -283,6 +312,15 @@ impl<T: AsyncRead + Unpin> AsyncRead for Filter<T> {
             return Poll::Ready(Ok(()));
         }
         loop {
+            if let Some(job)=&mut this.job{
+                let mut new=ready!(job.as_mut().poll(cx))?;
+                if this.close {force_close(&mut new)}
+                new.append(&mut this.pending);
+                this.pending=new;
+                this.ready=this.pending.len();
+                this.job=None;
+                this.done=true;
+            }
             if this.ready > this.offset {
                 let end = this.ready.min(this.offset + buf.remaining());
                 buf.put_slice(&this.pending[this.offset..end]);
@@ -317,13 +355,12 @@ impl<T: AsyncRead + Unpin> AsyncRead for Filter<T> {
                 if (100..200).contains(&code) && code != 101 {
                     this.ready = end;
                 } else {
-                    let rest = this.pending.split_off(end);
-                    if !apply(&mut this.pending, &this.ops, true) {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                    }
-                    this.pending.extend_from_slice(&rest);
-                    this.ready = this.pending.len();
-                    this.done = true;
+                    let rest=this.pending.split_off(end);
+                    let mut head=std::mem::replace(&mut this.pending,rest);
+                    let ops=std::mem::take(&mut this.ops);
+                    this.job=Some(Box::pin(async move{
+                        blocking(move||if apply(&mut head,&ops,true){Ok(head)}else{Err(io::ErrorKind::InvalidData.into())}).await?
+                    }));
                 }
                 continue;
             }
@@ -377,7 +414,7 @@ mod tests {
         let data = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: a\r\n\r\n\xff\x00";
         let mut filter = Filter::new(
             &data[..],
-            vec![Op::parse("if status=200 set X: b", true).unwrap()],
+            vec![Op::parse("if status=200 set X: b", true).unwrap()],false,
         );
         let mut out = vec![];
         filter.read_to_end(&mut out).await.unwrap();
@@ -400,19 +437,8 @@ fn execute(
     response: bool,
     body: Option<&str>,
 ) -> Option<String> {
-    let run = || execute_inner(source, token, response, body);
-    if tokio::runtime::Handle::try_current().is_ok_and(|r| r.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
-        tokio::task::block_in_place(run)
-    } else {
-        run()
-    }
-}
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn execute_inner(source: &str, token: Option<&str>, response: bool, body: Option<&str>) -> Option<String> {
     use rquickjs::{Context, Function, Runtime};
     use std::time::{Duration, Instant};
-    static LIMITER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let _lease = LIMITER.try_acquire().ok()?;
     if source.trim().is_empty() {
         return None;
     }
@@ -560,4 +586,14 @@ fn js_limits_and_isolation() {
             .as_deref(),
         Some("get")
     );
+}
+
+#[cfg(all(test,windows,target_arch="x86_64"))]
+#[tokio::test]
+async fn eight_parallel_header_scripts(){
+    let mut jobs=Vec::new();
+    for _ in 0..8 {
+        jobs.push(tokio::spawn(blocking(|| javascript("return {'X-Test':method};", Some("GET"), false).is_some_and(|ops|ops.len()==1))));
+    }
+    for job in jobs {assert!(job.await.unwrap().unwrap())}
 }

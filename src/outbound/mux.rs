@@ -33,6 +33,7 @@ enum Reply {
 }
 
 struct Carrier {
+    tun: bool,
     frames: mpsc::Sender<Vec<u8>>,
     routes: Routes,
     next_id: u16,
@@ -49,7 +50,8 @@ impl Client {
         dns: &DnsResolver,
     ) -> io::Result<BoxStream> {
         let mut carriers = self.0.lock().await;
-        carriers.retain(|carrier| !carrier.frames.is_closed());
+        let tun=super::hysteria2::tun_active();
+        carriers.retain(|carrier| !carrier.frames.is_closed() && carrier.tun == tun);
         let spare = carriers.iter_mut().find(|carrier| {
             carrier.next_id < u16::MAX && carrier.routes.lock().unwrap().len() < MAX_SESSIONS
         });
@@ -57,7 +59,7 @@ impl Client {
             Some(carrier) => carrier,
             None => {
                 let stream = timeout(Duration::from_secs(10), vmess::open_mux(cfg, dns)).await??;
-                carriers.push(Carrier::new(stream));
+                carriers.push(Carrier::new(stream,tun));
                 carriers.last_mut().unwrap()
             }
         };
@@ -66,7 +68,7 @@ impl Client {
 }
 
 impl Carrier {
-    fn new(stream: BoxStream) -> Self {
+    fn new(stream: BoxStream,tun:bool) -> Self {
         let (frames, mut pending) = mpsc::channel::<Vec<u8>>(64);
         let routes = Routes::default();
         let replies = Arc::clone(&routes);
@@ -99,6 +101,7 @@ impl Carrier {
         Self {
             frames,
             routes,
+            tun,
             next_id: 1,
         }
     }

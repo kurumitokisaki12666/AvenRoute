@@ -995,7 +995,12 @@ impl AppConfig {
             if matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2"){
                 crate::outbound::hysteria2::validate(proxy)?;
             }
-            if self.strict_routing && (proxy.server.trim().is_empty() || proxy.port == 0) {
+            let ranged = matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2")
+                && proxy.ports.as_deref().is_some_and(|s|!s.trim().is_empty());
+            if proxy.proxy_type.eq_ignore_ascii_case("vless") && proxy.flow.as_deref()==Some("xtls-rprx-vision") && proxy.reality_opts.is_none() {
+                missing("VLESS xtls-rprx-vision requires REALITY in this build".to_owned())?;
+            }
+            if self.strict_routing && (proxy.server.trim().is_empty() || (proxy.port == 0 && !ranged)) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
             }
             if let Some(name) = &proxy.dialer_proxy && !known(name) {

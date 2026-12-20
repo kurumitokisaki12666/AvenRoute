@@ -47,6 +47,15 @@ class ReleaseGate(unittest.TestCase):
         # Every row runs the actual check_remote entry point. The REST replies
         # and git SHA are synthetic, but GITHUB_OUTPUT is a real temporary file.
         cases = [
+            ("0.4.5+win.077", "v0.4.5+win.077", "false"),
+            ("0.4.5+win.077", "v0.4.5-rc.1+win.077", "true"),
+            ("0.4.5+win.077", "v0.4.5", None),
+            ("0.4.5+win.077", "v0.4.5+win.076", None),
+            ("0.4.5+win.077", "v0.4.5+win.077-rc.1", None),
+            ("0.4.5+win.077", "v0.4.5-rc.0+win.077", None),
+            ("0.4.5+win.77", "v0.4.5+win.77", None),
+            ("0.4.5+win.077.extra", "v0.4.5+win.077.extra", None),
+            ("0.4.5", "v0.4.5+win.077", None),
             ("0.2.1", "v0.2.1", "false"),
             ("0.2.1", "v0.2.1-rc.1", "true"),
             ("0.2.1", "v0.2.1-rc.0", None),

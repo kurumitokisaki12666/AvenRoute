@@ -1,11 +1,13 @@
 use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || env::var("CARGO_CFG_TARGET_ENV").as_deref()!=Ok("msvc") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let v = env!("CARGO_PKG_VERSION");
-    let csv = v.split('+').next().unwrap().replace('.', ",");
+    let csv = v.split(['+', '-']).next().unwrap().replace('.', ",");
     let src = out.join("AvenRoute.rc");
     let res = out.join("AvenRoute.res");
     fs::write(

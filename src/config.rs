@@ -997,8 +997,8 @@ impl AppConfig {
             }
             let ranged = matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2")
                 && proxy.ports.as_deref().is_some_and(|s|!s.trim().is_empty());
-            if proxy.proxy_type.eq_ignore_ascii_case("vless") && proxy.flow.as_deref()==Some("xtls-rprx-vision") && proxy.reality_opts.is_none() {
-                missing("VLESS xtls-rprx-vision requires REALITY in this build".to_owned())?;
+            if proxy.proxy_type.eq_ignore_ascii_case("vless") && matches!(proxy.flow.as_deref(),Some("xtls-rprx-vision"|"xtls-rprx-vision-udp443")) && proxy.reality_opts.as_ref().and_then(|opts|opts.public_key.as_deref()).is_none_or(|key|key.trim().is_empty()) {
+                missing("VLESS Vision requires REALITY with a non-empty public-key".to_owned())?;
             }
             if self.strict_routing && (proxy.server.trim().is_empty() || (proxy.port == 0 && !ranged)) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));

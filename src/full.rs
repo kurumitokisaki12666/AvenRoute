@@ -389,7 +389,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let Some(active)=weak.upgrade() else {break};
-                active.rewrite.tick();
+                let _=tokio::task::spawn_blocking(move || active.rewrite.tick()).await;
             }
         });
     }

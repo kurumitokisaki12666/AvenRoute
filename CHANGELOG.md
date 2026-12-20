@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4+win.076 — Windows test build
+
+- Restore QUIC keep-alive for active Hy2 and TUIC streams while retaining pool eviction. Retry a stale pooled stream once before receiving status or forwarding caller payload.
+- Preserve unread Salamander GRO segments. Validate both Vision flow names and require a REALITY public key for those flows.
+- Keep unrelated HTTP requests out of the script queue. Run scheduled scripts and rewrite validation outside async workers.
+- Embed MSVC version information and ship a file checksum manifest.
+
+
 ## 0.4.1+win.070
 
 - Negotiate HTTP/2 for owned debug origins, transform bounded gzip, deflate and Brotli bodies, stream lines with backpressure, and support five-field UTC cron alongside interval jobs.

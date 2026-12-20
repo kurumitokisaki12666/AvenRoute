@@ -148,7 +148,7 @@ struct JobState {
 }
 #[derive(Clone)]
 pub struct RewriteEngine {
-    cfg: std::sync::Arc<RwLock<Compiled>>,
+    cfg: std::sync::Arc<RwLock<std::sync::Arc<Compiled>>>,
 }
 
 impl RewriteEngine {
@@ -332,13 +332,13 @@ impl RewriteEngine {
         let Ok(mut guard) = self.cfg.write() else {
             return false;
         };
-        *guard = Compiled {
+        *guard = std::sync::Arc::new(Compiled {
             tls,
             jobs,
             config: next,
             programs,
             patterns,
-        };
+        });
         true
     }
     pub fn local_tls(&self, authority: &str) -> Option<crate::local_tls::Endpoint> {
@@ -351,10 +351,17 @@ impl RewriteEngine {
     pub fn enabled(&self) -> bool {
         self.cfg.read().is_ok_and(|state| state.config.enabled)
     }
-    pub fn evaluate_http(&self, url: &str, head: &mut Vec<u8>) -> RewriteAction {
-        let Ok(guard) = self.cfg.read() else {
-            return RewriteAction::Pass(vec![]);
-        };
+    pub async fn evaluate_http(&self, url: String, head: &mut Vec<u8>) -> std::io::Result<RewriteAction> {
+        let state=self.cfg.read().map_err(|_|std::io::Error::other("rewrite unavailable"))?.clone();
+        if !state.programs.iter().any(|p| p.request_js(&url)){
+            return Ok(Self::evaluate(&state,&url,head));
+        }
+        let mut h=std::mem::take(head);
+        let (result,new)=crate::hooks::blocking(move ||(Self::evaluate(&state,&url,&mut h),h)).await?;
+        *head=new;
+        Ok(result)
+    }
+    fn evaluate(guard:&Compiled,url:&str,head:&mut Vec<u8>)->RewriteAction {
         let cfg = &guard.config;
         if !cfg.enabled {
             return RewriteAction::Pass(vec![]);
@@ -442,7 +449,7 @@ fn preview_reject_response() {
         status,
         headers,
         body,
-    } = engine.evaluate_http("http://example.test", &mut vec![])
+    } = RewriteEngine::evaluate(&engine.cfg.read().unwrap(),"http://example.test", &mut vec![])
     else {
         panic!("expected rejection")
     };

@@ -91,6 +91,14 @@ def run(core,server,cipher):
             while endpoints() and time.monotonic()-start<25:time.sleep(.2)
             assert not endpoints() and c.poll() is None
             print('PASS idle pooled endpoint released in',round(time.monotonic()-start,2),'s')
+            assert len(test(22))==1
+            p.terminate()
+            p.wait(5)
+            p=launch(stack,[server,'run','-c','server.json'],wd)
+            time.sleep(.45)
+            assert p.poll() is None
+            test(23)
+            print('PASS first Hy2 request after server restart')
             return
         payload=secrets.token_bytes(113)
         socks_request((HOST,mixed),tcp.server_address[1],HOST,0,payload)

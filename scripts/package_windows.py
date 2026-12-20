@@ -30,6 +30,9 @@ def package(destination, driver):
     version = subprocess.check_output([EXE, "--version"], text=True).strip()
     if not re.fullmatch(r"AvenRoute [0-9]+\.[0-9]+\.[0-9]+(?:[-+][\w.-]+)?", version):
         raise ValueError("Unexpected version")
+    files["SHA256SUMS.txt"] = "".join(
+        f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in sorted(files)
+    ).encode("ascii")
     with zipfile.ZipFile(destination, "x", zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)

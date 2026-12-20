@@ -460,7 +460,8 @@ async fn handle_client(
             ("PUT", "/rewrite") => {
                 match serde_json::from_slice::<crate::rewrite::RewriteConfig>(body) {
                     Ok(cfg) => {
-                        if !state.tracker.rewrite.update(cfg) {
+                        let rewrite=state.tracker.rewrite.clone();
+                        if !tokio::task::spawn_blocking(move || rewrite.update(cfg)).await.unwrap_or(false) {
                             return write_json(&mut stream,400,&json!({"message":"invalid rewrite, script or local certificate"})).await;
                         }
                         write_empty(&mut stream, 204).await

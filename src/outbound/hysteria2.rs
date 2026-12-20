@@ -183,7 +183,7 @@ pub(super) async fn dial_transport(
     })?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(None);
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
     if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
@@ -281,7 +281,10 @@ pub async fn connect_hysteria2(
     hash.update([skip_cert_verify as u8,tun_active() as u8]);
     let pool_key:[u8;32]=hash.finalize().into();
     let slot=dns.hy2_tcp.slot(pool_key);
+    let mut retried=false;
+    let (pooled,send,mut recv,status)=loop {
     let mut guard=slot.lock().await;
+    let reused=guard.as_ref().is_some_and(|e| e.conn.close_reason().is_none());
     let pooled = if let Some(entry) = guard.as_ref().filter(|e| e.conn.close_reason().is_none()) {
         entry.clone()
     } else {
@@ -333,17 +336,8 @@ pub async fn connect_hysteria2(
     };
     drop(guard);
     // 3. Open TCP request bidirectional stream on pooled QUIC connection
-    let (mut send, mut recv) = match pooled.conn.open_bi().await {
-        Ok(pair) => pair,
-        Err(e) => {
-            let mut guard=slot.lock().await;
-            if guard.as_ref().is_some_and(|current|Arc::ptr_eq(current,&pooled)) { *guard=None; }
-            return Err(io::Error::other(
-                format!("Hysteria2 TCP stream: {e}"),
-            ));
-        }
-    };
-
+    let start=async {
+        let (mut send,mut recv)=pooled.conn.open_bi().await.map_err(io::Error::other)?;
     let authority = target.authority();
     let mut req = Vec::with_capacity(32 + authority.len());
     encode_quic_varint(0x401, &mut req);
@@ -354,6 +348,31 @@ pub async fn connect_hysteria2(
 
     // 4. Read TCP response header: status(1) + msg_len(varint) + msg + pad_len(varint) + pad
     let status = recv.read_u8().await?;
+        Ok::<_,io::Error>((send,recv,status))
+    };
+    // No caller bytes have been sent. Never replay after a server status.
+    let result=if reused && !retried {
+        // open_bi may succeed locally after a silent server restart. Distinguish
+        // a dead transport from a live peer waiting on a slow destination.
+        let before=pooled.conn.stats().udp_rx.datagrams;
+        let budget=(pooled.conn.rtt()*8).clamp(std::time::Duration::from_secs(2),std::time::Duration::from_secs(8));
+        tokio::pin!(start);
+        match tokio::time::timeout(budget,&mut start).await {
+            Ok(out)=>out,
+            Err(_) if pooled.conn.stats().udp_rx.datagrams!=before=>start.await,
+            Err(_)=>Err(io::Error::new(io::ErrorKind::TimedOut,"idle Hy2 peer stopped responding")),
+        }
+    } else {start.await};
+    match result {
+        Ok((send,recv,status))=>break (pooled,send,recv,status),
+        Err(e)=>{
+            let mut guard=slot.lock().await;
+            if guard.as_ref().is_some_and(|current|Arc::ptr_eq(current,&pooled)){*guard=None;}
+            if !reused || retried {return Err(e)}
+            retried=true;
+        }
+    }
+    };
     let msg_len = read_quic_varint(&mut recv).await? as usize;
     let mut msg = vec![0u8; msg_len.min(1024)];
     if msg_len > 0 {
@@ -600,11 +619,11 @@ fn ports_override_fallback(){
 pub(crate) struct Salamander {
     inner:Arc<dyn quinn::AsyncUdpSocket>,
     key:Vec<u8>,
-    receive:Mutex<Vec<u8>>,
+    receive:Mutex<GroBatch>,
 }
 impl Salamander{
     pub(crate) fn new(inner:Arc<dyn quinn::AsyncUdpSocket>,password:&str)->Self{
-        Self{inner,key:password.as_bytes().to_vec(),receive:Mutex::new(vec![0;65535])}
+        Self{inner,key:password.as_bytes().to_vec(),receive:Mutex::new(GroBatch::new())}
     }
 }
 impl std::fmt::Debug for Salamander{
@@ -620,23 +639,63 @@ impl quinn::AsyncUdpSocket for Salamander{
     self.inner.try_send(&quinn::udp::Transmit{contents:&data,segment_size:None,..*t})
  }
  fn poll_recv(&self,cx:&mut Context<'_>,bufs:&mut [std::io::IoSliceMut<'_>],meta:&mut [quinn::udp::RecvMeta])->Poll<io::Result<usize>>{
-    let mut data=self.receive.lock().map_err(|_|io::Error::other("QUIC receive buffer unavailable"))?;
-    let mut m=[quinn::udp::RecvMeta::default()];
-    let n=std::task::ready!(self.inner.poll_recv(cx,&mut [std::io::IoSliceMut::new(&mut data)],&mut m))?;
-    let mut count=0;
-    if n>0{
-        for packet in data[..m[0].len].chunks(m[0].stride.max(1)){
-            if count>=bufs.len().min(meta.len()){break}
-            if let Some(plain)=salamander_deobfuscate(&self.key,packet)
+    let mut batch=self.receive.lock().map_err(|_|io::Error::other("QUIC receive buffer unavailable"))?;
+    if batch.offset>=batch.meta.len {
+        let mut m=[quinn::udp::RecvMeta::default()];
+        let n=std::task::ready!(self.inner.poll_recv(cx,&mut [std::io::IoSliceMut::new(&mut batch.data)],&mut m))?;
+        if n==0 {cx.waker().wake_by_ref();return Poll::Pending}
+        batch.offset=0;
+        batch.meta=m[0];
+    }
+    let count=batch.drain(&self.key,bufs,meta);
+    if count==0{cx.waker().wake_by_ref();Poll::Pending}else{Poll::Ready(Ok(count))}
+ }
+}
+
+// Keep unread segments in the original allocation, bounded by one GRO batch.
+struct GroBatch {
+    data: Vec<u8>,
+    offset: usize,
+    meta: quinn::udp::RecvMeta,
+}
+impl GroBatch {
+    fn new() -> Self {
+        Self { data: vec![0;65535],offset:0,meta:Default::default() }
+    }
+    fn drain(&mut self,key:&[u8],bufs:&mut [std::io::IoSliceMut<'_>],meta:&mut [quinn::udp::RecvMeta])->usize {
+        let mut count=0;
+        while self.offset<self.meta.len && count<bufs.len().min(meta.len()){
+            let end=self.offset.saturating_add(self.meta.stride.max(1)).min(self.meta.len);
+            let packet=&self.data[self.offset..end];
+            self.offset=end;
+            if let Some(plain)=salamander_deobfuscate(key,packet)
                 && !plain.is_empty() && plain.len()<=bufs[count].len(){
                 bufs[count][..plain.len()].copy_from_slice(&plain);
-                meta[count]=m[0];
+                meta[count]=self.meta;
                 meta[count].len=plain.len();
                 meta[count].stride=plain.len();
                 count+=1;
             }
         }
+        count
     }
-    if count==0{cx.waker().wake_by_ref();Poll::Pending}else{Poll::Ready(Ok(count))}
- }
+}
+#[test]
+fn gro_pending_segments_survive_single_slot(){
+    let mut batch=GroBatch::new();
+    for i in 1..=3 {
+        let packet=salamander_obfuscate(b"test",&[i;8],&[i;32]);
+        batch.meta.stride=packet.len();
+        let pos=batch.meta.len;
+        batch.data[pos..pos+packet.len()].copy_from_slice(&packet);
+        batch.meta.len+=packet.len();
+    }
+    for i in 1..=3 {
+        let mut out=[0;32];
+        let mut m=[quinn::udp::RecvMeta::default()];
+        assert_eq!(batch.drain(b"test",&mut [std::io::IoSliceMut::new(&mut out)],&mut m),1);
+        assert_eq!(out,[i;32]);
+        assert_eq!(m[0].stride,32);
+    }
+    assert_eq!(batch.offset,batch.meta.len);
 }

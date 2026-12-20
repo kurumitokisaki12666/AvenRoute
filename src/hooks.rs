@@ -79,6 +79,11 @@ pub struct Program {
     ops: Vec<Op>,
     matcher: regex::Regex,
 }
+impl Program {
+    pub(crate) fn request_js(&self,url:&str)->bool{
+        !self.response && self.matcher.is_match(url) && self.ops.iter().any(|op|op.name.is_empty())
+    }
+}
 pub fn compile(cfg: &RewriteConfig) -> Option<Vec<Program>> {
     let mut result = vec![];
     let mut count = 0;
@@ -270,10 +275,7 @@ pub(crate) async fn blocking<T:Send+'static>(f:impl FnOnce()->T+Send+'static)->i
     tokio::task::spawn_blocking(move||{let _permit=permit;f()}).await.map_err(io::Error::other)
 }
 pub(crate) async fn request(engine:crate::rewrite::RewriteEngine,url:String,head:&mut Vec<u8>)->io::Result<RewriteAction>{
-    let mut h=std::mem::take(head);
-    let (action,new)=blocking(move|| (engine.evaluate_http(&url,&mut h),h)).await?;
-    *head=new;
-    Ok(action)
+    engine.evaluate_http(url,head).await
 }
 type HeaderJob=Pin<Box<dyn std::future::Future<Output=io::Result<Vec<u8>>>+Send>>;
 /// Delay only the first final response header. Interim messages (100 Continue)
@@ -313,12 +315,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for Filter<T> {
         }
         loop {
             if let Some(job)=&mut this.job{
-                let mut new=ready!(job.as_mut().poll(cx))?;
+                let result=ready!(job.as_mut().poll(cx));
+                this.job=None;
+                let mut new=result?;
                 if this.close {force_close(&mut new)}
                 new.append(&mut this.pending);
                 this.pending=new;
                 this.ready=this.pending.len();
-                this.job=None;
                 this.done=true;
             }
             if this.ready > this.offset {
@@ -358,6 +361,15 @@ impl<T: AsyncRead + Unpin> AsyncRead for Filter<T> {
                     let rest=this.pending.split_off(end);
                     let mut head=std::mem::replace(&mut this.pending,rest);
                     let ops=std::mem::take(&mut this.ops);
+                    if !ops.iter().any(|op|op.name.is_empty()){
+                        if !apply(&mut head,&ops,true){return Poll::Ready(Err(io::ErrorKind::InvalidData.into()))}
+                        if this.close {force_close(&mut head)}
+                        head.append(&mut this.pending);
+                        this.pending=head;
+                        this.ready=this.pending.len();
+                        this.done=true;
+                        continue
+                    }
                     this.job=Some(Box::pin(async move{
                         blocking(move||if apply(&mut head,&ops,true){Ok(head)}else{Err(io::ErrorKind::InvalidData.into())}).await?
                     }));

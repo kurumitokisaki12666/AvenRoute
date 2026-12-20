@@ -99,8 +99,9 @@ pub async fn run_prepared_tun(
     // completely outside the 198.18.0.0/16 Fake-IP pool and RFC1918 LAN blocks.
     // Also attach the Android VPN IPv6 gateway so dual-stack games/apps never blackhole IPv6.
     let tun_v6 = Ipv6Addr::new(0xfd00, 0xa7e0, 0x726f, 0, 0, 0, 0, 1);
-    let tcp = TcpLayer::new(Ipv4Addr::new(198, 19, 254, 1), Some(tun_v6), mtu);
-    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(8192);
+    let tcp = TcpLayer::new(Ipv4Addr::new(198, 19, 254, 1), cfg.ipv6.then_some(tun_v6), mtu);
+    let ipv4_only = !cfg.ipv6;
+    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>((4 * 1024 * 1024 / mtu.max(1)).clamp(64, 2048));
     // Leave room to detect and discard oversize packets without parsing a truncated frame.
     let mut buffer = vec![0; mtu + 1];
     {
@@ -115,12 +116,11 @@ pub async fn run_prepared_tun(
             router,
             tracker,
             tcp,
-            mtu,
-            false,
+            (mtu, ipv4_only),
             |cx| receive(&fd, cx, &mut buffer),
             move |raw| {
                 // Bound the queue. TCP can retransmit; UDP is best-effort.
-                let _ = tx.try_send(raw);
+                if tx.try_send(raw).is_err() { super::udp_flow::dropped(); }
             },
         ) => result,
         result = async {
@@ -134,8 +134,15 @@ pub async fn run_prepared_tun(
                         Err(_) => break,
                     }
                 }
+                tokio::task::yield_now().await;
                 for packet in &batch {
-                    transmit(&fd, packet).await?;
+                    match tokio::time::timeout(std::time::Duration::from_millis(25), transmit(&fd, packet)).await {
+                        Ok(Ok(())) => {}
+                        Err(_) => { super::udp_flow::dropped(); break; }
+                        Ok(Err(e)) if matches!(e.kind(), io::ErrorKind::WriteZero | io::ErrorKind::InvalidInput)
+                            || matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) => super::udp_flow::dropped(),
+                        Ok(Err(e)) => return Err(e),
+                    }
                 }
             }
             Ok(())

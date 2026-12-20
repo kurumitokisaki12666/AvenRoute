@@ -405,7 +405,7 @@ impl AsyncWrite for SsAeadStream {
     }
 }
 
-fn derive_ss2022_subkey(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+pub(super) fn derive_ss2022_subkey(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
     let mut input = Vec::with_capacity(psk.len() + salt.len());
     input.extend_from_slice(psk);
     input.extend_from_slice(salt);
@@ -413,7 +413,7 @@ fn derive_ss2022_subkey(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
     derived[..key_len].to_vec()
 }
 
-fn decode_ss2022_psk(password: &str, key_len: usize) -> io::Result<Vec<u8>> {
+pub(super) fn decode_ss2022_psk(password: &str, key_len: usize) -> io::Result<Vec<u8>> {
     // Support single PSK or multi-user `iPSK:uPSK` (use the last key as session PSK)
     let last = password.trim().rsplit(':').next().unwrap_or(password.trim());
     let decoded = STANDARD

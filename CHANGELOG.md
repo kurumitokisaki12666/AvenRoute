@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.4.4+win.076 — Windows test build
+
+- Restore QUIC keep-alive for active Hy2 and TUIC streams while retaining pool eviction. Retry a stale pooled stream once before receiving status or forwarding caller payload.
+- Preserve unread Salamander GRO segments. Validate both Vision flow names and require a REALITY public key for those flows.
+- Keep unrelated HTTP requests out of the script queue. Run scheduled scripts and rewrite validation outside async workers.
+- Embed MSVC version information and ship a file checksum manifest.
+
+
+## 0.4.1+win.070
+
+- Negotiate HTTP/2 for owned debug origins, transform bounded gzip, deflate and Brotli bodies, stream lines with backpressure, and support five-field UTC cron alongside interval jobs.
+
+## 0.4.0+win.069
+
+- Add certificate-matched debug origins, bounded HTTP text body hooks and periodic header jobs with run counters. Support an authenticated loopback controller alongside native desktop TOML listeners.
+
+## 0.3.9+win.068
+
+- Add opt-in local HTTP/1.1 TLS debugging with owned certificates and verified loopback origins. No global trust changes.
+- Windows x64 full builds support bounded QuickJS method/status hooks returning X- headers. Existing header commands remain available.
+
+## 0.3.6+win.064
+
+- Merge routing failure handling, UDP policy invalidation, transactional reloads, URL-safe timeout diagnostics, REALITY and persistent XUDP fixes with Windows runtime TUN handoff.
+- Limit TUN TCP to 512 flows with 64 KiB buffers and up to eight larger Windows receive windows. Release completed flows earlier, retain delayed half-close replies and share UDP scratch space per worker.
+- Reduce relay and Hysteria2 buffer budgets. Run tests/windows_tun_memory.py on an isolated elevated Windows test host for the upload and working-set benchmark.
+
+## 0.3.5+win.063 (bundled with Kazenlo 0.6.3)
+
+- Finish the controller's 401 response reliably when a request body arrives after its headers.
+- Wait for both Windows source addresses to leave the tentative state before adding capture routes and reporting readiness.
+- Avoid IPv4 ranges already in use by another interface and only configure adapter DNS when DNS hijacking is requested.
+
+- Add a session-scoped Windows TUN switch. The desktop sets AVENROUTE_RUNTIME_TUN=1 with a loopback controller and nonempty secret. GET /configs advertises windows-tun-switch. PATCH /tun/windows accepts an enabled boolean and shares reload admission. Explicit AVENROUTE_TUN_ENABLE overrides disable the runtime switch.
+- Validate live capture against refreshed policy, select current egress interfaces before adding routes and release binding on disable. Listener sockets and policy remain resident.
+- Accept bracketed IPv6 server fields from older imports. Reject incompatible Windows Fake-IP range reloads instead of returning success with the old range.
+
+## 0.3.5 (candidate)
+
+- Reject malformed terminal rules and missing rule sets, default unmatched YAML/JSON routes to REJECT and invalidate UDP on policy changes.
+- Queue UDP before routing, bound TUN memory, validate dual-stack ingress and isolate fake destinations.
+- Negotiate X25519MLKEM768 or X25519 with REALITY. Keep Vision decoders alive across writes, authenticate and multiplex Hy2 UDP with bounded reassembly, reuse SS session keys.
+- Bound group probes and avoid failed Smart choices. Monitor the Android owner process.
+
 ## 0.3.4
 
 - Wire `ConnectionTracker` into Windows and Linux TUN TCP/UDP forwarding so

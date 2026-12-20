@@ -83,7 +83,7 @@ impl Target {
         }
     }
 
-    #[cfg(feature="full")]
+    #[cfg(feature = "full")]
     pub fn authority(&self) -> String {
         match &self.host {
             Host::Ip(IpAddr::V6(v6)) => format!("[{v6}]:{}", self.port),

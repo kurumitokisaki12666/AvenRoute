@@ -7,16 +7,21 @@ import subprocess
 import tomllib
 
 
+NUMERIC = r"(?:0|[1-9][0-9]*)"
+VERSION = rf"{NUMERIC}(?:\.{NUMERIC}){{2}}(?:\+win\.[0-9]{{3}})?"
+
+
 def channel(version, tag):
-    # RC is a distribution channel for the exact same source tree. It must
-    # never relax the match against the complete numeric package version.
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
-        raise ValueError("expected a numeric package version")
+    # Preserve the exact build identity, with RC before the SemVer metadata.
+    if not re.fullmatch(VERSION, version):
+        raise ValueError("expected X.Y.Z with optional +win.NNN")
     if tag == "v" + version:
         return "stable"
-    if re.fullmatch("v" + re.escape(version) + r"-rc\.[1-9][0-9]*", tag):
+    base, plus, build = version.partition("+")
+    suffix = plus + build
+    if re.fullmatch("v" + re.escape(base) + r"-rc\.[1-9][0-9]*" + re.escape(suffix), tag):
         return "rc"
-    raise ValueError(f"tag must be v{version} or v{version}-rc.N (N >= 1)")
+    raise ValueError(f"tag must be v{version} or v{base}-rc.N{suffix} (N >= 1)")
 
 
 def verify(version, tag, head, main, tagged, runs):

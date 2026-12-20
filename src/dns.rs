@@ -197,6 +197,8 @@ impl FakeIpPool {
 }
 
 pub struct DnsResolver {
+    pub(crate) hy2_tcp: crate::outbound::hysteria2::Pool,
+    pub(crate) hy2_udp: crate::outbound::hy2_udp::Pool,
     enabled: bool,
     listen: Option<SocketAddr>,
     system_resolver_fallback: bool,
@@ -355,11 +357,10 @@ impl DnsResolver {
                         .and_then(|set| cache_policy_set(&mut loaded_sets, key, set))
                 } else if let Some(selector) = key.strip_prefix("geosite:") {
                     let database = geosite.get_or_insert_with(|| {
-                        let Some(path) = config.geosite_path.as_deref() else {
-                            warnings.push("geosite selectors require dns.geosite-path".to_owned());
-                            return None;
-                        };
-                        let path = base.unwrap_or_else(|| Path::new(".")).join(path);
+                        let dir=base.unwrap_or_else(||Path::new("."));
+                        let path=if let Some(path)=config.geosite_path.as_deref(){dir.join(path)}
+                        else if dir.join("geosite.dat").is_file(){dir.join("geosite.dat")}
+                        else {std::env::current_exe().ok()?.parent()?.join("geosite.dat")};
                         match GeoSite::load(&path) {
                             Ok(database) => Some(database),
                             Err(error) => {
@@ -413,6 +414,8 @@ impl DnsResolver {
             slow_families: race::SlowFamilies::default(),
             fake_range,
             fake_ip: fake_range.map(|net| Arc::new(RwLock::new(FakeIpPool::new(net)))),
+            hy2_tcp: Default::default(),
+            hy2_udp: Default::default(),
             fake_filters: config
                 .fake_ip_filter
                 .iter()
@@ -466,6 +469,14 @@ impl DnsResolver {
 
     fn is_filtered(&self, name: &str) -> bool {
         self.fake_filters.iter().any(|pattern| {
+            let bare = pattern.strip_prefix("+.").or_else(|| pattern.strip_prefix("*."));
+            let pat = bare.unwrap_or(pattern);
+            if pat != "*" && pat.contains('*') {
+                let mut labels = name.rsplit('.');
+                return pat.rsplit('.').all(|part| labels.next().is_some_and(|label|
+                    !label.is_empty() && (part == "*" || label == part)))
+                    && (bare.is_some() || labels.next().is_none());
+            }
             if let Some(suffix) = pattern
                 .strip_prefix("*.")
                 .or_else(|| pattern.strip_prefix("+."))
@@ -1483,6 +1494,14 @@ nameserver-policy:
         assert!(parse_dns_response(&response, &a).is_err());
     }
 
+    #[test]
+    fn game_filters_match_whole_labels() {
+        let dns = DnsResolver::new(&DnsConfig { fake_ip_filter: vec!["+.stun.*.*".into(), "time.*.com".into()], ..Default::default() });
+        assert!(dns.is_filtered("a.stun.example.org"));
+        assert!(!dns.is_filtered("notstun.example.org"));
+        assert!(dns.is_filtered("time.example.com"));
+        assert!(!dns.is_filtered("x.time.example.com"));
+    }
     #[test]
     fn fake_lease_has_four_ttls_of_grace() {
         let mut pool = FakeIpPool::new("198.18.0.0/30".parse().unwrap());

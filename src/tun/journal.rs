@@ -6,22 +6,37 @@ use std::os::windows::fs::OpenOptionsExt;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetProcessTimes(handle:isize, created:*mut u64, exit:*mut u64, kernel:*mut u64, user:*mut u64) -> i32;
+    fn GetCurrentProcess() -> isize;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn WaitForSingleObject(handle: isize, timeout: u32) -> u32;
     fn CloseHandle(handle: isize) -> i32;
 }
 
-fn dead(pid: u32) -> io::Result<bool> {
-    // SYNCHRONIZE only. Access denial cannot prove a process is dead.
+fn creation(process:isize) -> io::Result<u64> {
+    let (mut created, mut exit, mut kernel, mut user) = (0,0,0,0);
+    if unsafe { GetProcessTimes(process,&mut created,&mut exit,&mut kernel,&mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(created)
+}
+fn dead(record:&Record) -> io::Result<bool> {
+    // Access denial cannot prove a process is dead.
     unsafe {
-        let process = OpenProcess(0x100000, 0, pid);
+        let process = OpenProcess(0x101000, 0, record.pid);
         if process == 0 {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(87) { Ok(true) } else { Err(error) };
         }
         let result = WaitForSingleObject(process, 0);
+        let started = creation(process);
         CloseHandle(process);
-        Ok(result == 0)
+        if result == 0 { return Ok(true); }
+        let started = started?;
+        Ok(match record.created {
+            Some(previous) => previous != started,
+            None => (started / 10_000_000).saturating_sub(11_644_473_600) > record.timestamp,
+        })
     }
 }
 
@@ -34,6 +49,8 @@ struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Record {
     pid: u32,
+    #[serde(default)]
+    created: Option<u64>,
     timestamp: u64,
     index: u32,
     name: String,
@@ -75,7 +92,7 @@ impl Journal {
     pub(super) fn recover(&self, wintun: &wintun::Wintun) -> io::Result<usize> {
         if !self.path.try_exists()? { return Ok(0); }
         let mut record: Record = serde_json::from_slice(&fs::read(&self.path)?)?;
-        if !dead(record.pid)? { return Err(io::Error::other("TUN owner still running")); }
+        if !dead(&record)? { return Err(io::Error::other("TUN owner still running")); }
         let mut count = 0;
         match wintun::Adapter::open(wintun, &record.name) {
             Ok(adapter) => {
@@ -126,6 +143,7 @@ impl Journal {
         }
         self.save(&Record {
             pid: std::process::id(),
+            created: Some(creation(unsafe { GetCurrentProcess() })?),
             timestamp: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
             index, name: name.to_owned(), guid: guid.to_string(),
             routes: routes.iter().map(|&prefix| Entry {

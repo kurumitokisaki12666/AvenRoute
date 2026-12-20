@@ -39,13 +39,27 @@ pub struct ApiState {
     pub warnings: RwLock<Vec<String>>,
     pub blocked_local_ports: Vec<u16>,
     pub listeners: [Option<SocketAddr>; 6],
+    #[cfg(windows)]
+    pub runtime_tun: Option<Arc<crate::tun::runtime::Switch>>,
     pub active_tun: Option<crate::config::TunConfig>,
     pub tun_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     pub tun_active: std::sync::atomic::AtomicBool,
-    pub rewrite: Arc<crate::rewrite::RewriteEngine>,
 }
 
 impl ApiState {
+    fn current_tun(&self) -> Option<crate::config::TunConfig> {
+        #[cfg(windows)]
+        if let Some(switch) = &self.runtime_tun { return switch.current(); }
+        self.active_tun.clone()
+    }
+
+    fn can_switch_tun(&self) -> bool {
+        #[cfg(windows)]
+        { self.runtime_tun.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn warn_restart_changes(&self, cfg: &mut AppConfig) -> io::Result<()> {
         // The listeners own immutable credentials. A 204 here could leave a
         // previously anonymous listener running after an apparent auth change.
@@ -66,10 +80,11 @@ impl ApiState {
             cfg.warnings.push(format!("{label} change requires a restart (running {}, requested {})",
                 show(running), show(wanted)));
         }
-        if cfg.tun.enable != self.active_tun.is_some() {
+        let live = self.current_tun();
+        if cfg.tun.enable != live.is_some() {
             cfg.warnings.push("tun.enable is ignored on reload; restart required".into());
         }
-        if let Some(active) = &self.active_tun
+        if let Some(active) = &live
             && (active.route_addresses != cfg.tun.route_addresses || active.auto_route != cfg.tun.auto_route) {
             cfg.warnings.push("tun.route-address or auto-route changed; restart required".into());
         }
@@ -206,7 +221,21 @@ async fn handle_client(
                 .is_some_and(|v| v.trim() == expected);
             let query_ok = extract_query_param(&full_path, "token").is_some_and(|t| t == *secret);
             if !header_ok && !query_ok {
-                return write_json(&mut stream, 401, &json!({ "message": "Unauthorized" })).await;
+                write_json(&mut stream, 401, &json!({ "message": "Unauthorized" })).await?;
+                // Winsock can reset a socket closed with unread input. Send the
+                // denial immediately (even for Expect: 100-continue), then discard
+                // at most the already bounded body. Never parse or dispatch it.
+                if total < hend + content_len {
+                    stream.shutdown().await?;
+                    let until = deadline.min(Instant::now() + Duration::from_millis(250));
+                    while total < hend + content_len {
+                        match read_before(&mut stream, &mut buf[total..hend + content_len], until).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total += n,
+                        }
+                    }
+                }
+                return Ok(());
             }
         }
 
@@ -254,7 +283,25 @@ async fn handle_client(
                 )
                 .await
             }
+            #[cfg(windows)]
+            ("PATCH", "/tun/windows") => {
+                let Some(switch) = &state.runtime_tun else {
+                    return write_json(&mut stream, 403, &json!({"message":"live TUN is disabled"})).await;
+                };
+                let Some(enabled) = serde_json::from_slice::<Value>(body).ok()
+                    .and_then(|v| v.get("enabled")?.as_bool()) else {
+                    return write_json(&mut stream, 400, &json!({"message":"expected enabled boolean"})).await;
+                };
+                let Ok(_permit) = reload_slot.try_acquire_owned() else {
+                    return write_json(&mut stream, 503, &json!({"message":"configuration busy"})).await;
+                };
+                match switch.set(enabled).await {
+                    Ok(()) => write_json(&mut stream, 200, &json!({"enabled":switch.current().is_some()})).await,
+                    Err(e) => write_json(&mut stream, 400, &json!({"message":e.to_string()})).await,
+                }
+            }
             ("GET", "/configs") => {
+                let live = state.current_tun();
                 let router = state.current_router();
                 let fmt = state.source_format.read().map(|s| s.clone()).unwrap_or_default();
                 let warns = state.warnings.read().map(|w| w.clone()).unwrap_or_default();
@@ -267,14 +314,15 @@ async fn handle_client(
                         "mixed-port": state.mixed_port,
                         "allow-lan": state.allow_lan,
                         "compatible-reload": true,
+                        "windows-tun-switch": state.can_switch_tun(),
                         "mode": router.mode().as_str(),
                         "source-format": fmt,
                         "strict-routing": router.strict_routing(),
                         "warnings": warns,
                         "tun": {
-                            "enabled": state.active_tun.is_some()
+                            "enabled": live.is_some()
                                 || state.tun_active.load(std::sync::atomic::Ordering::Relaxed),
-                            "route-address": state.active_tun.as_ref()
+                            "route-address": live.as_ref()
                                 .filter(|tun| tun.auto_route)
                                 .map(|tun| tun.route_addresses.as_slice()).unwrap_or_default(),
                         },
@@ -323,10 +371,19 @@ async fn handle_client(
                 .await;
                 let reply = match result {
                     _ if Instant::now() >= deadline => (504, Some("config reload timed out".to_owned())),
-                    Ok(Ok(PendingPolicy { router, format: fmt, warnings: mut warns, caches })) => {
+                    Ok(Ok(PendingPolicy { #[cfg(windows)] plan, router, format: fmt, warnings: mut warns, caches })) => {
+                        #[cfg(windows)]
+                        if let (Some(switch), Some(plan)) = (&state.runtime_tun, plan) {
+                            switch.update(plan);
+                        }
                         // No cache writes from a timed-out parse can become visible.
                         // Publish only after the router swap, under the reload permit.
-                        *state.router.write().map_err(|_| io::Error::other("router unavailable"))? = router;
+                        {
+                            let mut active = state.router.write().map_err(|_| io::Error::other("router unavailable"))?;
+                            router.outbounds().set_smart_takeover(active.outbounds().smart_takeover());
+                            active.outbounds().invalidate_routes();
+                            *active = router;
+                        }
                         state.health_check_reload.notify_one();
                         match work.run(move || Ok(caches.publish())).await {
                             Ok(messages) => warns.extend(messages),
@@ -378,6 +435,11 @@ async fn handle_client(
                 let snap = state.tracker.snapshot();
                 write_json(&mut stream, 200, &snap).await
             }
+            ("DELETE", p) if p.starts_with("/connections/") => {
+                if p[13..].parse().is_ok_and(|id|state.tracker.close_one(id)){
+                    write_empty(&mut stream,204).await
+                }else{write_json(&mut stream,404,&json!({"message":"connection not found"})).await}
+            }
             ("DELETE", "/connections") => {
                 state.tracker.clear_active();
                 write_empty(&mut stream, 204).await
@@ -390,14 +452,18 @@ async fn handle_client(
                 state.tracker.reset_policies();
                 write_empty(&mut stream, 204).await
             }
+            ("GET", "/rewrite/jobs") => write_json(&mut stream,200,&state.tracker.rewrite.jobs()).await,
             ("GET", "/rewrite") => {
-                let snap = state.rewrite.snapshot();
+                let snap = state.tracker.rewrite.snapshot();
                 write_json(&mut stream, 200, &snap).await
             }
             ("PUT", "/rewrite") => {
                 match serde_json::from_slice::<crate::rewrite::RewriteConfig>(body) {
                     Ok(cfg) => {
-                        state.rewrite.update(cfg);
+                        let rewrite=state.tracker.rewrite.clone();
+                        if !tokio::task::spawn_blocking(move || rewrite.update(cfg)).await.unwrap_or(false) {
+                            return write_json(&mut stream,400,&json!({"message":"invalid rewrite, script or local certificate"})).await;
+                        }
                         write_empty(&mut stream, 204).await
                     }
                     Err(err) => {
@@ -424,6 +490,7 @@ async fn handle_client(
                     tun_cfg.enable = true;
                     tun_cfg.device = Some(format!("fd-sock:{sock}"));
                     tun_cfg.mtu = Some(mtu);
+                    tun_cfg.ipv6 = payload.get("ipv6").and_then(Value::as_bool).unwrap_or(false);
                     tun_cfg.auto_route = false;
                     tun_cfg.dns_hijack = vec!["any:53".to_owned(), "tcp://any:53".to_owned()];
                     tun_cfg.sniff_tcp = true;
@@ -475,7 +542,7 @@ async fn handle_client(
                 state.tun_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_empty(&mut stream, 204).await
             }
-            _ if path.starts_with("/group/") && path.ends_with("/delay") => {
+            ("GET", _) if path.starts_with("/group/") && path.len() > 13 && path.ends_with("/delay") => {
                 let router = state.current_router();
                 let raw_name = &path["/group/".len()..path.len() - "/delay".len()];
                 let name = url_decode(raw_name);
@@ -564,6 +631,8 @@ async fn handle_client(
 }
 
 struct PendingPolicy {
+    #[cfg(windows)]
+    plan: Option<crate::tun::runtime::Plan>,
     router: Arc<Router>,
     format: String,
     warnings: Vec<String>,
@@ -586,10 +655,13 @@ async fn reload_router_from_path(
     // swap the router when immutable process settings would be ignored.
     let restart = || io::Error::new(io::ErrorKind::Unsupported,
         "listener, credentials, connection limit, TUN or Fake-IP change requires a restart");
-    if compatible_only && (cfg.secret != state.secret
+    if cfg.secret != state.secret
         || cfg.authentication.as_slice() != state.authentication.as_ref()
-        || cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
-        || state.active_tun.as_ref().is_some_and(|active| *active != cfg.tun)) {
+    {
+        return Err(restart());
+    }
+    if compatible_only && (cfg.allow_lan != state.allow_lan || cfg.max_connections != state.max_connections
+        || state.current_tun().as_ref().is_some_and(|active| *active != cfg.tun)) {
         return Err(restart());
     }
     let before = cfg.warnings.len();
@@ -601,7 +673,7 @@ async fn reload_router_from_path(
         cfg.warnings.push("strict-routing downgraded true -> false".into());
     }
     if let Err(err) = current.outbounds().dns().validate_reload(&cfg.dns) {
-        if compatible_only {
+        if compatible_only || !cfg!(target_os = "android") {
             return Err(err);
         }
         // In hot-reload mode (e.g. Android resident core switching between
@@ -648,7 +720,7 @@ async fn reload_router_from_path(
     cfg.warnings.extend(policy_warnings);
     // Reload replaces the routing policy, not the live adapter or OS routes.
     #[cfg(windows)]
-    let cfg = if let Some(active) = &state.active_tun {
+    let cfg = if let Some(active) = &state.current_tun() {
         let mut cfg = cfg;
         let warnings = crate::tun::validate_capture(active, &cfg, &providers.proxy_sets, false, false).await?;
         cfg.warnings.extend(warnings);
@@ -657,7 +729,12 @@ async fn reload_router_from_path(
         cfg
     };
     let blocked_local_ports = state.blocked_local_ports.clone();
-    work.run(move || build_reload_router(cfg, providers, path.parent(), blocked_local_ports, current)).await
+    #[cfg(windows)]
+    let plan = state.runtime_tun.as_ref().map(|_| crate::tun::runtime::Plan::new(&cfg, &providers));
+    let next = work.run(move || build_reload_router(cfg, providers, path.parent(), blocked_local_ports, current)).await?;
+    #[cfg(windows)]
+    let next = PendingPolicy { plan, ..next };
+    Ok(next)
 }
 
 fn build_reload_router(
@@ -706,7 +783,7 @@ fn build_reload_router(
     warnings.extend(providers.warnings);
     warnings.extend(outbounds.warnings.clone());
     warnings.extend(router.warnings.clone());
-    Ok(PendingPolicy { router, format: cfg.source_format, warnings, caches: providers.caches })
+    Ok(PendingPolicy { #[cfg(windows)] plan: None, router, format: cfg.source_format, warnings, caches: providers.caches })
 }
 
 fn request_content_length(headers: &[httparse::Header<'_>]) -> Result<usize, &'static str> {
@@ -969,10 +1046,11 @@ mod tests {
             warnings: RwLock::new(vec![]),
             blocked_local_ports: vec![],
             listeners: [None; 6],
+            #[cfg(windows)]
+            runtime_tun: None,
             active_tun: None,
             tun_task: std::sync::Mutex::new(None),
             tun_active: std::sync::atomic::AtomicBool::new(false),
-            rewrite: Arc::new(crate::rewrite::RewriteEngine::new()),
         })
     }
 
@@ -980,6 +1058,25 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         (client, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn unauthorized_split_body_gets_complete_denial_before_drain() {
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().secret = Some("local-test".into());
+        let (mut client, server) = client_pair().await;
+        client.write_all(b"PATCH /tun/windows HTTP/1.1\r\nContent-Length: 2\r\n\r\n").await.unwrap();
+        let worker = tokio::spawn(handle_client(
+            server, state, Arc::new(Semaphore::new(1)), API_READ_TIMEOUT,
+        ));
+        let mut response = String::new();
+        timeout(Duration::from_secs(2), client.read_to_string(&mut response))
+            .await.unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(response.ends_with(r#"{"message":"Unauthorized"}"#));
+        assert!(!worker.is_finished(), "must drain the outstanding request bytes");
+        client.write_all(b"{}").await.unwrap();
+        timeout(Duration::from_secs(1), worker).await.unwrap().unwrap().unwrap();
     }
 
     async fn controller_request(request: &str, state: Arc<ApiState>, slot: Arc<Semaphore>) -> String {

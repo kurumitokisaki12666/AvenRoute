@@ -8,6 +8,10 @@ mod ip_device;
 mod outbound;
 mod provider;
 mod rewrite;
+mod hooks;
+mod local_tls;
+mod payload;
+mod schedule;
 mod route;
 mod tun;
 
@@ -65,6 +69,17 @@ fn static_bind_conflicts_respect_dynamic_ports_and_interfaces() {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "android")]
+    if let Some(owner) = std::env::var("KAZENLO_OWNER_PID").ok().and_then(|s| s.parse::<i32>().ok()).filter(|pid| *pid > 1) {
+        // Android can kill the whole Java process without calling Service.onDestroy.
+        // Signal zero probes existence only. Never signal the parent.
+        std::thread::Builder::new().name("vpn-owner".into()).spawn(move || loop {
+            if unsafe { libc::kill(owner, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                std::process::exit(0);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })?;
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--check") {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -145,6 +160,17 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     };
 
     let mut cfg = config::load_config(config_path.as_deref(), &source)?;
+    if !check_only && cfg.source_format == "legacy-toml"
+        && let Ok(endpoint) = env::var("AVENROUTE_DESKTOP_API")
+    {
+        let addr = endpoint.parse::<std::net::SocketAddr>()?;
+        let token = env::var("AVENROUTE_DESKTOP_TOKEN")?;
+        if !addr.ip().is_loopback() || addr.port()==0 || token.len()!=64 || !token.bytes().all(|v|v.is_ascii_hexdigit()) {
+            return Err("invalid local controller".into());
+        }
+        cfg.external_controller=Some(addr);
+        cfg.secret=Some(token);
+    }
     #[cfg(windows)]
     let tun_enabled = match env::var("AVENROUTE_TUN_ENABLE").as_deref() {
         Ok("1") => true,
@@ -234,6 +260,13 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     } else {
         Vec::new()
     };
+    // Only the local authenticated desktop controller can opt into live TUN.
+    #[cfg(windows)]
+    let runtime = (!check_only && cfg.external_controller.is_some_and(|a| a.ip().is_loopback())
+        && cfg.secret.as_ref().is_some_and(|s| !s.trim().is_empty())
+        && env::var("AVENROUTE_RUNTIME_TUN").as_deref() == Ok("1")
+        && env::var_os("AVENROUTE_TUN_ENABLE").is_none())
+        .then(|| tun::runtime::Switch::new(tun::runtime::Plan::new(&cfg, &providers), tun_enabled));
     // A check still loads providers and compiles the complete routing policy.
     async fn bind_tcp(addr: Option<std::net::SocketAddr>, check: bool) -> io::Result<Option<TcpListener>> {
         match addr {
@@ -350,6 +383,16 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
     }
     let shared_router = Arc::new(RwLock::new(Arc::clone(&router)));
     let tracker = Arc::new(ConnectionTracker::new());
+    if cfg.external_controller.is_some() {
+        let weak=Arc::downgrade(&tracker);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let Some(active)=weak.upgrade() else {break};
+                let _=tokio::task::spawn_blocking(move || active.rewrite.tick()).await;
+            }
+        });
+    }
     let auth: Arc<[AuthCredential]> = cfg.authentication.into();
     let slots = Arc::new(Semaphore::new(cfg.max_connections));
 
@@ -451,6 +494,7 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
                             // A concurrent subscription switch supersedes this bootstrap.
                             let Ok(mut guard) = shared.write() else { return };
                             if !Arc::ptr_eq(&guard, &expected) { return; }
+                            guard.outbounds().invalidate_routes();
                             updated.set_mode(guard.mode());
                             expected = Arc::new(updated);
                             *guard = Arc::clone(&expected);
@@ -477,13 +521,15 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
         addr(&redir_listener)?, addr(&api_listener)?, dns_listener.as_ref().map(DnsListener::local_addr).transpose()?];
     let mut servers = JoinSet::new();
     #[cfg(windows)]
-    if let Some(tun) = prepared_tun {
-        servers.spawn(tun.serve(
-            cfg.tun.clone(),
-            Arc::clone(&shared_router),
-            Arc::clone(&tracker),
-        ));
-    }
+    let runtime_tun = if let Some((switch, rx)) = runtime {
+        servers.spawn(switch.clone().run(rx, prepared_tun, shared_router.clone(), tracker.clone()));
+        Some(switch)
+    } else {
+        if let Some(tun) = prepared_tun {
+            servers.spawn(tun.serve(cfg.tun.clone(), shared_router.clone(), tracker.clone(), None));
+        }
+        None
+    };
     #[cfg(not(windows))]
     if cfg.tun.enable {
         servers.spawn(tun::start_tun(
@@ -540,10 +586,11 @@ async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> R
             source_format: RwLock::new(cfg.source_format),
             warnings: RwLock::new(all_warnings),
             listeners,
+            #[cfg(windows)]
+            runtime_tun,
             active_tun: tun_enabled.then_some(cfg.tun),
             tun_task: std::sync::Mutex::new(None),
             tun_active: std::sync::atomic::AtomicBool::new(false),
-            rewrite: Arc::new(rewrite::RewriteEngine::new()),
             blocked_local_ports,
         });
         servers.spawn(async move { api::serve(l, state).await });

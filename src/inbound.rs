@@ -34,6 +34,7 @@ pub enum Inbound {
 
 #[derive(Clone)]
 struct ActiveConn {
+    _stop: tokio::sync::watch::Sender<u64>,
     id: u64,
     host: String,
     port: u16,
@@ -115,6 +116,7 @@ fn unix_now_ms() -> u64 {
 }
 
 pub struct ConnectionTracker {
+    pub rewrite: crate::rewrite::RewriteEngine,
     next_id: AtomicU64,
     started_at_ms: AtomicU64,
     upload_total: AtomicU64,
@@ -128,6 +130,7 @@ impl ConnectionTracker {
     pub fn new() -> Self {
         let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
+            rewrite: crate::rewrite::RewriteEngine::new(),
             next_id: AtomicU64::new(1),
             started_at_ms: AtomicU64::new(unix_now_ms()),
             upload_total: AtomicU64::new(0),
@@ -170,8 +173,8 @@ impl ConnectionTracker {
                     .filter_map(|c| {
                         let cur_up = c.upload.load(Ordering::Relaxed);
                         let cur_down = c.download.load(Ordering::Relaxed);
-                        let prev_up = c.flushed_up.swap(cur_up, Ordering::Relaxed);
-                        let prev_down = c.flushed_down.swap(cur_down, Ordering::Relaxed);
+                        let prev_up = c.flushed_up.fetch_max(cur_up, Ordering::Relaxed);
+                        let prev_down = c.flushed_down.fetch_max(cur_down, Ordering::Relaxed);
                         let du = cur_up.saturating_sub(prev_up);
                         let dd = cur_down.saturating_sub(prev_down);
                         if du > 0 || dd > 0 {
@@ -210,11 +213,11 @@ impl ConnectionTracker {
             policies.entry(outbound.to_owned()).or_default().connections += 1;
         }
         if let Ok(mut map) = self.active.write() {
-            let cancel = self.cancel_tx.subscribe();
+            let (_stop,cancel) = tokio::sync::watch::channel(0);
             map.insert(
                 id,
                 ActiveConn {
-                    id,
+                    _stop, id,
                     host: target.host_str(),
                     port: target.port(),
                     outbound: outbound.to_owned(),
@@ -235,8 +238,8 @@ impl ConnectionTracker {
         if let Some(c) = removed {
             let cur_up = c.upload.load(Ordering::Relaxed);
             let cur_down = c.download.load(Ordering::Relaxed);
-            let prev_up = c.flushed_up.swap(cur_up, Ordering::Relaxed);
-            let prev_down = c.flushed_down.swap(cur_down, Ordering::Relaxed);
+            let prev_up = c.flushed_up.fetch_max(cur_up, Ordering::Relaxed);
+            let prev_down = c.flushed_down.fetch_max(cur_down, Ordering::Relaxed);
             let du = cur_up.saturating_sub(prev_up);
             let dd = cur_down.saturating_sub(prev_down);
             if du > 0 || dd > 0 {
@@ -251,6 +254,9 @@ impl ConnectionTracker {
         }
     }
 
+    pub fn close_one(&self,id:u64)->bool {
+        self.active.read().is_ok_and(|map| map.get(&id).is_some_and(|c|c._stop.send(1).is_ok()))
+    }
     pub fn clear_active(&self) {
         self.flush_active_into_policies();
         if let Ok(mut map) = self.active.write() {
@@ -297,7 +303,7 @@ impl ConnectionTracker {
                     .collect()
             })
             .unwrap_or_default();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
         let policies_json: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
         json!({
             "startedAtMs": self.started_at_ms.load(Ordering::Relaxed),
@@ -339,19 +345,19 @@ impl ConnectionTracker {
     }
 }
 
-const RELAY_START: usize = 32 * 1024;
-const RELAY_GROW: usize = 128 * 1024;
+const RELAY_START: usize = 16 * 1024;
+const RELAY_GROW: usize = if cfg!(target_os = "android") { 64 * 1024 } else { 128 * 1024 };
 const RELAY_GROW_AFTER: u64 = 64 * 1024;
 // A socket read and write each consume Tokio budget. Leave room for the
 // opposite direction and other tasks even when both sockets stay ready.
 const RELAY_TURNS: usize = 32;
-const RELAY_BULK: usize = 256 * 1024;
+const RELAY_BULK: usize = if cfg!(target_os = "android") { 128 * 1024 } else { 256 * 1024 };
 const RELAY_SLICE: u64 = 2 * 1024 * 1024;
 
 // One reusable buffer per worker and size class. A backpressured writer
 // keeps ownership of its outstanding bytes across polls, even on migration.
-// Bound active bulk leases to 64 MiB across the runtime for maximum throughput.
-static BULK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
+// At most 64 active bulk leases (16 MiB on desktop), allocated on demand.
+static BULK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 thread_local! {
     static BURST_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     static BULK_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
@@ -571,14 +577,17 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     let (id, mut cancel, conn_up, conn_down) = tracker.register(target, outbound, "tcp");
+    struct Registration<'a>(&'a ConnectionTracker,u64);
+    impl Drop for Registration<'_>{
+        fn drop(&mut self){self.0.unregister(self.1)}
+    }
+    let _registration=Registration(tracker,id);
     let mut up = RelayDirection::with_counters(conn_up, &tracker.upload_total);
     let mut down = RelayDirection::with_counters(conn_down, &tracker.download_total);
-    let result = tokio::select! {
+    tokio::select! {
         r = relay_io(client, upstream, &mut up, &mut down) => r.map(|_| ()),
         _ = cancel.changed() => Ok(()),
-    };
-    tracker.unregister(id);
-    result
+    }
 }
 
 pub async fn handle(
@@ -957,7 +966,7 @@ async fn reply_socks5(
 
 enum HttpRequest {
     Connect(Target),
-    Plain { target: Target, rewritten_head: Vec<u8> },
+    Plain { target: Target, rewritten_head: Vec<u8>, url: String, head_only: bool },
 }
 
 async fn handle_http(
@@ -993,14 +1002,45 @@ async fn handle_http(
                         return Err(error);
                     }
                 };
+            if client.get_ref().peer_addr()?.ip().to_canonical().is_loopback()
+                && outbound_name.eq_ignore_ascii_case("DIRECT")
+                && let Some(endpoint)=tracker.rewrite.local_tls(&target.authority())
+            {
+                reply_http(client, 200).await?;
+                let (tx,rx)=tokio::sync::watch::channel(tokio::time::Instant::now());
+                return tokio::select!{
+                    result=endpoint.serve(crate::payload::Activity(client,tx),upstream,&target,&tracker.rewrite)=>result,
+                    timeout=crate::payload::idle(rx)=>timeout,
+                };
+            }
             reply_http(client, 200).await?;
 
             tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await
         }
         HttpRequest::Plain {
             target,
-            rewritten_head,
+            mut rewritten_head, url, head_only,
         } => {
+            let enabled=tracker.rewrite.enabled();
+            let action=if enabled {
+                crate::hooks::request(tracker.rewrite.clone(),url,&mut rewritten_head).await?
+            }else{crate::rewrite::RewriteAction::Pass(vec![])};
+            let hooks = match action {
+                crate::rewrite::RewriteAction::Pass(hooks) => hooks,
+                crate::rewrite::RewriteAction::Respond { status, headers, body } => {
+                let mut reply = format!("HTTP/1.1 {status} Local\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+                for (name, value) in headers {
+                    if http::HeaderValue::from_str(&value).is_err() {
+                        return reply_http(client, 502).await;
+                    }
+                    reply.push_str(&format!("{name}: {value}\r\n"));
+                }
+                reply.push_str("\r\n");
+                client.write_all(reply.as_bytes()).await?;
+                if !head_only { client.write_all(&body).await?; }
+                return client.flush().await;
+                }
+            };
             let connection = timeout(CONNECT_TIMEOUT, router.connect(&target)).await;
             let (mut upstream, outbound_name) =
                 match connection.unwrap_or_else(|elapsed| Err(elapsed.into())) {
@@ -1016,7 +1056,26 @@ async fn handle_http(
                         return Err(error);
                     }
                 };
+            if crate::hooks::has_body(&hooks) {
+                if !client.get_ref().peer_addr()?.ip().to_canonical().is_loopback() || !target.ip().is_some_and(|ip|ip.is_loopback()) || !outbound_name.eq_ignore_ascii_case("DIRECT") {
+                    return reply_http(client,403).await;
+                }
+                let (tx,rx)=tokio::sync::watch::channel(tokio::time::Instant::now());
+                let mut client=crate::payload::Activity(client,tx);
+                return tokio::select!{
+                    result=crate::payload::exchange(&mut client,upstream,rewritten_head,hooks)=>result,
+                    timeout=crate::payload::idle(rx)=>timeout,
+                };
+            }
+            // A raw relay cannot apply HTTP rules to the next request. Re-enter
+            // the proxy parser on a fresh connection when rewriting is active.
+            let close=enabled && !is_upgrade(&rewritten_head);
+            if close { crate::hooks::force_close(&mut rewritten_head); }
             upstream.write_all(&rewritten_head).await?;
+            if close || !hooks.is_empty() {
+                let mut filtered = crate::hooks::Filter::new(upstream, hooks,close);
+                return tracked_relay(client, &mut filtered, tracker, &target, &outbound_name).await;
+            }
 
             tracked_relay(client, &mut upstream, tracker, &target, &outbound_name).await
         }
@@ -1088,7 +1147,9 @@ async fn read_http(client: &mut Client, auth: &[AuthCredential]) -> Result<HttpR
     }
 
     // Plain HTTP proxy request: e.g., GET http://example.com:8080/path HTTP/1.1
-    let (host_port, origin_path) = if let Some(rest) = raw_path.strip_prefix("http://") {
+    let (host_port, origin_path) = if let Some(rest) = raw_path.strip_prefix("http://").or_else(||{
+        if is_upgrade(&request){ raw_path.strip_prefix("ws://") }else{ None }
+    }) {
         match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
@@ -1145,6 +1206,8 @@ async fn read_http(client: &mut Client, auth: &[AuthCredential]) -> Result<HttpR
     Ok(HttpRequest::Plain {
         target,
         rewritten_head: rewritten.into_bytes(),
+        url: format!("http://{host_port}{origin_path}"),
+        head_only: method == "HEAD",
     })
 }
 
@@ -1372,4 +1435,22 @@ mod relay_tests {
             .await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
+}
+
+fn is_upgrade(head:&[u8])->bool {
+    let mut upgrade=false;
+    let mut connection=false;
+    for line in head.split(|b|*b==b'\n').skip(1) {
+        let Some(i)=line.iter().position(|b|*b==b':') else{continue};
+        let value=line[i+1..].trim_ascii();
+        upgrade|=line[..i].eq_ignore_ascii_case(b"upgrade") && !value.is_empty();
+        connection|=line[..i].eq_ignore_ascii_case(b"connection") &&
+            value.split(|b|*b==b',').any(|v|v.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+    }
+    upgrade && connection
+}
+#[test]
+fn upgrade_needs_both_headers(){
+    assert!(is_upgrade(b"GET / HTTP/1.1\r\nConnection: keep-alive, UpGrade\r\nUpgrade: websocket\r\n\r\n"));
+    assert!(!is_upgrade(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"));
 }

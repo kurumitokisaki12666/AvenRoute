@@ -46,6 +46,8 @@ pub struct AuthCredential {
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct TunConfig {
     #[serde(default)]
+    pub ipv6: bool,
+    #[serde(default)]
     pub enable: bool,
     #[serde(default)]
     pub device: Option<String>,
@@ -200,13 +202,24 @@ pub struct RealityOpts {
     pub short_id: Option<String>,
 }
 
+fn proxy_server<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let host = String::deserialize(deserializer)?;
+    // YAML has a separate port. Older link importers wrote URI brackets here.
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string())
+            .map_err(serde::de::Error::custom);
+    }
+    Ok(host)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProxyConfig {
     pub name: String,
     #[serde(rename = "type")]
     pub proxy_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "proxy_server")]
     pub server: String,
     #[serde(default, deserialize_with = "deserialize_u16_flex")]
     pub port: u16,
@@ -871,7 +884,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         proxy_providers,
         rule_providers,
         rules,
-        default_target: if strict { "REJECT" } else { "DIRECT" }.to_owned(),
+        default_target: "REJECT".to_owned(),
         warnings,
     })
 }
@@ -978,7 +991,16 @@ impl AppConfig {
         let known = |name: &str| names.contains_key(name) || name.eq_ignore_ascii_case("PASS")
             || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
         for proxy in &self.proxies {
-            if self.strict_routing && (proxy.server.trim().is_empty() || proxy.port == 0) {
+            #[cfg(feature="full")]
+            if matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2"){
+                crate::outbound::hysteria2::validate(proxy)?;
+            }
+            let ranged = matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2")
+                && proxy.ports.as_deref().is_some_and(|s|!s.trim().is_empty());
+            if proxy.proxy_type.eq_ignore_ascii_case("vless") && proxy.flow.as_deref().map(str::trim).is_some_and(|f|f.eq_ignore_ascii_case("xtls-rprx-vision") || f.eq_ignore_ascii_case("xtls-rprx-vision-udp443")) && proxy.reality_opts.as_ref().and_then(|opts|opts.public_key.as_deref()).is_none_or(|key|key.trim().is_empty()) {
+                return Err(strict_policy_error("VLESS Vision requires REALITY with a non-empty public-key"));
+            }
+            if self.strict_routing && (proxy.server.trim().is_empty() || (proxy.port == 0 && !ranged)) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
             }
             if let Some(name) = &proxy.dialer_proxy && !known(name) {
@@ -1340,7 +1362,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
         .and_then(|r| r.get("final"))
         .and_then(|v| v.as_str())
         .map(|t| if t.eq_ignore_ascii_case("direct") { "DIRECT".to_owned() } else { t.to_owned() })
-        .unwrap_or_else(|| "DIRECT".to_owned());
+        .unwrap_or_else(|| "REJECT".to_owned());
 
     if let Some(route_rules) = root
         .get("route")
@@ -1504,6 +1526,20 @@ rules:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vision_needs_key_even_with_case_and_spaces() {
+        for flow in [" XTLS-RPRX-VISION ", "XtLs-rprx-vision-UDP443"] {
+            let mut cfg = parse_mihomo_yaml(&format!("mixed-port: 7890\nproxies:\n  - {{name: test, type: vless, server: localhost, port: 443, flow: '{flow}'}}")).unwrap();
+            assert!(cfg.validate_policy_outbounds(&mut HashMap::new()).unwrap_err().to_string().contains("public-key"));
+        }
+    }
+    #[test]
+    fn bracketed_ipv6_proxy_hosts_are_normalized() {
+        let proxy: super::ProxyConfig = serde_yaml::from_str(
+            "{name: v6, type: socks5, server: '[2001:db8::1]', port: 1080}").unwrap();
+        assert_eq!(proxy.server, "2001:db8::1");
+    }
+
     #[test]
     fn geodata_aliases_and_unknown_fields(){
         for yaml in ["dns: {geosite-path: explicit.dat}","dns: {geodata-path: explicit.dat}","geodata-path: explicit.dat"]{

@@ -1,6 +1,8 @@
 use std::io;
 #[cfg(windows)]
 mod journal;
+#[cfg(windows)]
+pub(crate) mod runtime;
 
 #[cfg(windows)]
 pub(crate) fn recover_windows(force: bool) -> io::Result<usize> {
@@ -74,7 +76,8 @@ fn parse_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
         return None;
     }
     let udp = UdpPacket::new_checked(&packet[ip.payload.clone()]).ok()?;
-    if udp.dst_port() == 0
+    if udp.dst_port() == 0 || udp.src_port() == 0
+        || matches!((udp.src_port(), udp.dst_port()), (546, 547) | (547, 546))
         || udp.checksum() == 0
         || !udp.verify_checksum(&ip.source.into(), &ip.destination.into())
     {
@@ -186,11 +189,11 @@ fn ipv4_udp_checksum(src: [u8; 4], dst: [u8; 4], udp_segment: &[u8]) -> u16 {
     sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
     sum += 17u32; // UDP protocol
     sum += udp_segment.len() as u32;
-    let mut chunks = udp_segment.chunks_exact(2);
-    for chunk in &mut chunks {
+    let (chunks, tail) = udp_segment.as_chunks::<2>();
+    for chunk in chunks {
         sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = tail.first() {
         sum += u32::from(u16::from_be_bytes([last, 0]));
     }
     while (sum >> 16) != 0 {
@@ -213,7 +216,120 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 }
 
 #[cfg(windows)]
+fn tun_ipv4(occupied: [bool; 2]) -> io::Result<Ipv4Addr> {
+    match occupied {
+        [false, _] => Ok(Ipv4Addr::new(198, 18, 0, 1)),
+        [true, false] => Ok(Ipv4Addr::new(198, 19, 0, 1)),
+        _ => Err(io::Error::new(io::ErrorKind::AddrInUse,
+            "Windows TUN address conflict: both 198.18.0.0/16 and 198.19.0.0/16 are in use")),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn tun_avoids_another_adapters_subnet() {
+    assert_eq!(tun_ipv4([false, true]).unwrap().octets(), [198, 18, 0, 1]);
+    assert_eq!(tun_ipv4([true, false]).unwrap().octets(), [198, 19, 0, 1]);
+    assert_eq!(tun_ipv4([true, true]).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+}
+
+#[cfg(windows)]
+fn available_tun_ipv4() -> io::Result<Ipv4Addr> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::*,
+        Networking::WinSock::AF_INET,
+    };
+    let mut table = std::ptr::null_mut();
+    let mut occupied = [false; 2];
+    // SAFETY: IP Helper returns only AF_INET rows. The table owns the flexible
+    // array, and is released once after all reads of the inline addresses.
+    unsafe {
+        let rc = GetUnicastIpAddressTable(AF_INET, &mut table);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        if table.is_null() {
+            return Err(io::Error::other("missing Windows IPv4 address table"));
+        }
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*table).NumEntries as usize,
+        );
+        for row in rows {
+            let addr = row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
+            if let [198, n @ 18..=19, ..] = addr {
+                occupied[usize::from(n - 18)] = true;
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    tun_ipv4(occupied)
+}
+
+#[cfg(windows)]
+fn addresses_ready(states: [i32; 2]) -> io::Result<bool> {
+    use windows_sys::Win32::Networking::WinSock::{IpDadStateDuplicate, IpDadStatePreferred};
+    if states.contains(&IpDadStateDuplicate) {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "Windows TUN 地址冲突"));
+    }
+    Ok(states == [IpDadStatePreferred; 2])
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_tun_requires_both_addresses_before_handoff() {
+    use windows_sys::Win32::Networking::WinSock::{
+        IpDadStateDuplicate as DUP, IpDadStatePreferred as OK, IpDadStateTentative as WAIT,
+    };
+    assert!(!addresses_ready([WAIT, OK]).unwrap());
+    assert!(!addresses_ready([OK, WAIT]).unwrap());
+    assert!(addresses_ready([OK, OK]).unwrap());
+    assert_eq!(addresses_ready([DUP, OK]).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+}
+
+#[cfg(windows)]
+fn wait_for_tun_addresses(index: u32, ipv4: Ipv4Addr) -> io::Result<()> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::{GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW},
+        Networking::WinSock::*,
+    };
+    use std::time::{Duration, Instant};
+
+    // An Up interface may still have Tentative addresses for several seconds.
+    // Keep the old path until both source addresses have passed Windows DAD.
+    let mut v4 = SOCKADDR_IN { sin_family: AF_INET, ..Default::default() };
+    v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ipv4.octets());
+    let mut v6 = SOCKADDR_IN6 { sin6_family: AF_INET6, ..Default::default() };
+    v6.sin6_addr.u.Byte = TUN_IPV6.octets();
+    let state = |address| -> io::Result<i32> {
+        let mut row = MIB_UNICASTIPADDRESS_ROW {
+            InterfaceIndex: index, Address: address, ..Default::default()
+        };
+        // SAFETY: both address variants carry their family and the row is valid
+        // for the duration of this synchronous call. No table is retained.
+        let rc = unsafe { GetUnicastIpAddressEntry(&mut row) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(row.DadState)
+    };
+    let start = Instant::now();
+    loop {
+        let states = [state(SOCKADDR_INET { Ipv4: v4 })?, state(SOCKADDR_INET { Ipv6: v6 })?];
+        if addresses_ready(states)? {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(8) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut,
+                format!("Windows TUN 地址未就绪，接口 {index}，IPv4/IPv6 状态 {states:?}")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(windows)]
 pub(crate) struct WindowsTun {
+    ipv4: Ipv4Addr,
     routes: WindowsRoutes,
     session: Arc<wintun::Session>,
     name: String,
@@ -246,6 +362,7 @@ impl WindowsTun {
         if journal.pending(false)? {
             println!("TUN-RECOVERED {}",journal.recover(&wintun)?);
         }
+        let ipv4 = available_tun_ipv4()?;
         let adapter =
             wintun::Adapter::create(&wintun, name, "AvenRoute TUN", None).map_err(|e| {
                 io::Error::other(format!(
@@ -266,7 +383,7 @@ impl WindowsTun {
                 "address",
                 &ipv4_name,
                 "source=static",
-                "address=198.18.0.1",
+                &format!("address={ipv4}"),
                 "mask=255.255.0.0",
                 "gateway=none",
                 "store=active",
@@ -296,7 +413,7 @@ impl WindowsTun {
                 ],
             )?;
         }
-        if cfg.auto_route && !prefixes.is_empty() {
+        if cfg.auto_route && !prefixes.is_empty() && !cfg.dns_hijack.is_empty() {
             // Point Wintun IPv4 & IPv6 DNS into the TUN subnet so system DNS queries hit dns-hijack
             let _ = configure_wintun(
                 "IPv4 DNS",
@@ -306,7 +423,7 @@ impl WindowsTun {
                     "dnsservers",
                     &ipv4_name,
                     "source=static",
-                    "address=198.18.0.2",
+                    &format!("address=198.{}.0.2", ipv4.octets()[1]),
                     "register=none",
                     "validate=no",
                 ],
@@ -328,6 +445,7 @@ impl WindowsTun {
         let session = adapter
             .start_session(4 * 1024 * 1024)
             .map_err(|e| io::Error::other(format!("failed to start Wintun session: {e}")))?;
+        wait_for_tun_addresses(index, ipv4)?;
         let name = adapter.get_name().map_err(io::Error::other)?;
         let mut routes = WindowsRoutes {
             journal, name: name.clone(), guid: adapter.get_guid(), index,
@@ -344,6 +462,7 @@ impl WindowsTun {
             routes.installed = planned;
         }
         Ok(Self {
+            ipv4,
             routes,
             session: Arc::new(session),
             name,
@@ -356,9 +475,11 @@ impl WindowsTun {
         cfg: TunConfig,
         router: Arc<RwLock<Arc<Router>>>,
         tracker: Arc<crate::inbound::ConnectionTracker>,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> io::Result<()> {
         use tokio::sync::mpsc;
         let Self {
+            ipv4,
             session,
             name,
             mtu,
@@ -368,8 +489,8 @@ impl WindowsTun {
         // Keep routes installed for exactly the lifetime of this data plane.
         let routes = routes;
         println!("TUN-ROUTES {}", routes.installed.len());
-        let tcp = tcp::TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), Some(TUN_IPV6), mtu);
-        println!("TUN {name} 198.18.0.1/16 {TUN_IPV6}");
+        let tcp = tcp::TcpLayer::new(ipv4, Some(TUN_IPV6), mtu);
+        println!("TUN {name} {ipv4}/16 {TUN_IPV6}");
 
         let (packet_tx, mut packet_rx) = mpsc::channel(256);
         let recv_session = Arc::clone(&session);
@@ -387,13 +508,13 @@ impl WindowsTun {
             Ok(())
         });
 
+        if let Some(ready) = ready { let _ = ready.send(()); }
         run_data_plane(
             cfg,
             router,
             tracker,
             tcp,
-            mtu,
-            false,
+            (mtu, false),
             |cx| packet_rx.poll_recv(cx).map(Ok),
             move |raw| send_packet(&session, &raw),
         )
@@ -479,102 +600,128 @@ pub(crate) async fn validate_capture(
     check_only: bool,
     offline: bool,
 ) -> io::Result<Vec<String>> {
-    let routes = windows_route_prefixes(active)?;
-    let mut warnings = Vec::new();
-    if routes.is_empty() { return Ok(warnings); }
-    let mut ranges = vec![
-        ("TUN IPv4", "198.18.0.0/15".parse::<ipnet::IpNet>().unwrap()),
-        ("TUN IPv6", "fd00:a7e0:726f::/64".parse().unwrap()),
-    ];
-    for (source, socket) in [("控制接口", cfg.external_controller), ("Mixed", cfg.mixed),
-        ("SOCKS", cfg.socks5), ("HTTP", cfg.http_connect)] {
-        if let Some(addr) = socket {
-            ranges.push((source, addr.ip().into()));
-        }
-    }
-    for rule in &cfg.rules {
-        use crate::config::RawRule;
-        let dynamic_direct = |kind: &str, target: &str| {
-            matches!(kind.to_ascii_uppercase().as_str(), "GEOIP" | "GEOSITE")
-                && target.eq_ignore_ascii_case("DIRECT")
-        };
-        if warnings.is_empty() && match rule {
-            RawRule::Structured { kind, target, .. } => dynamic_direct(kind, target),
-            RawRule::Mihomo(raw) => {
-                let mut fields = raw.split(',').map(str::trim);
-                dynamic_direct(fields.next().unwrap_or_default(), fields.nth(1).unwrap_or_default())
+    CaptureChecks::collect(cfg, providers, check_only).validate(active, offline).await
+}
+
+// Retain only the conflict inputs, never a second config or node credentials.
+#[cfg(windows)]
+pub(crate) struct CaptureChecks {
+    ranges: Vec<(&'static str, ipnet::IpNet)>,
+    hosts: std::collections::BTreeSet<(bool, String)>,
+    warnings: Vec<String>,
+}
+
+#[cfg(windows)]
+impl CaptureChecks {
+    pub(crate) fn collect(
+        cfg: &crate::config::AppConfig,
+        providers: &std::collections::HashMap<String, Vec<crate::config::ProxyConfig>>,
+        check_only: bool,
+    ) -> Self {
+        let mut warnings = Vec::new();
+        let mut ranges = vec![
+            ("TUN IPv4", "198.18.0.0/15".parse::<ipnet::IpNet>().unwrap()),
+            ("TUN IPv6", "fd00:a7e0:726f::/64".parse().unwrap()),
+        ];
+        for (source, socket) in [("控制接口", cfg.external_controller), ("Mixed", cfg.mixed),
+            ("SOCKS", cfg.socks5), ("HTTP", cfg.http_connect)] {
+            if let Some(addr) = socket {
+                ranges.push((source, addr.ip().into()));
             }
-            RawRule::Mrs(_) => false,
-        } {
-            let note = if check_only { "未打开网卡" } else { "已启用出站绑定" };
-            warnings.push(format!("无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）"));
         }
-        let value = match rule {
-            RawRule::Structured { kind, value, target, .. }
-                if kind.to_ascii_lowercase().contains("cidr") && target.eq_ignore_ascii_case("DIRECT") => Some(value.as_str()),
-            RawRule::Mihomo(raw) => {
-                let mut fields = raw.split(',').map(str::trim);
-                let kind = fields.next().unwrap_or_default();
-                let value = fields.next();
-                if kind.to_ascii_uppercase().starts_with("IP-CIDR") &&
-                    fields.next().is_some_and(|v| v.eq_ignore_ascii_case("DIRECT")) { value } else { None }
+        for rule in &cfg.rules {
+            use crate::config::RawRule;
+            let dynamic_direct = |kind: &str, target: &str| {
+                matches!(kind.to_ascii_uppercase().as_str(), "GEOIP" | "GEOSITE")
+                    && target.eq_ignore_ascii_case("DIRECT")
+            };
+            if warnings.is_empty() && match rule {
+                RawRule::Structured { kind, target, .. } => dynamic_direct(kind, target),
+                RawRule::Mihomo(raw) => {
+                    let mut fields = raw.split(',').map(str::trim);
+                    dynamic_direct(fields.next().unwrap_or_default(), fields.nth(1).unwrap_or_default())
+                }
+                RawRule::Mrs(_) => false,
+            } {
+                let note = if check_only { "未打开网卡" } else { "已启用出站绑定" };
+                warnings.push(format!("无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）"));
             }
-            _ => None,
-        };
-        if let Some(net) = value.and_then(|v| v.parse().ok()) {
-            ranges.push(("DIRECT", net));
+            let value = match rule {
+                RawRule::Structured { kind, value, target, .. }
+                    if kind.to_ascii_lowercase().contains("cidr") && target.eq_ignore_ascii_case("DIRECT") => Some(value.as_str()),
+                RawRule::Mihomo(raw) => {
+                    let mut fields = raw.split(',').map(str::trim);
+                    let kind = fields.next().unwrap_or_default();
+                    let value = fields.next();
+                    if kind.to_ascii_uppercase().starts_with("IP-CIDR") &&
+                        fields.next().is_some_and(|v| v.eq_ignore_ascii_case("DIRECT")) { value } else { None }
+                }
+                _ => None,
+            };
+            if let Some(net) = value.and_then(|v| v.parse().ok()) {
+                ranges.push(("DIRECT", net));
+            }
         }
-    }
-    for &route in &routes {
-        for &(name, other) in &ranges { check_range(route, other, name)?; }
-        for &other in routes.range(..route) { check_range(route, other, "其他捕获网段")?; }
-    }
-    let mut hosts = std::collections::BTreeSet::new();
-    for proxy in cfg.proxies.iter().chain(providers.values().flatten()) {
-        hosts.insert((true, proxy.server.clone()));
-    }
-    let dns = &cfg.dns;
-    for server in dns.nameserver.iter().chain(&dns.default_nameserver)
-        .chain(&dns.proxy_server_nameserver).chain(&dns.fallback)
-        .chain(dns.nameserver_policy.values().flat_map(|v| v.as_slice())).chain(&dns.listen) {
-        if server == "system" { continue; }
-        let host = if let Ok(socket) = server.parse::<std::net::SocketAddr>() {
-            socket.ip().to_string()
-        } else if let Ok(url) = reqwest::Url::parse(server) {
-            url.host_str().unwrap_or(server).trim_matches(['[', ']']).to_string()
-        } else { server.clone() };
-        hosts.insert((false, host));
-    }
-    if offline {
-        for (proxy, host) in hosts {
-            let source = if proxy { "代理服务器" } else { "DNS" };
-            let ip = host.parse::<std::net::IpAddr>().map_err(|_| io::Error::new(
-                io::ErrorKind::AddrNotAvailable, format!("offline: {source} {host} requires DNS resolution for TUN checks")))?;
-            for &route in &routes { check_range(route, ip.into(), source)?; }
+        let mut hosts = std::collections::BTreeSet::new();
+        for proxy in cfg.proxies.iter().chain(providers.values().flatten()) {
+            hosts.insert((true, proxy.server.clone()));
         }
-        return Ok(warnings);
-    }
-    use futures_util::{stream, StreamExt};
-    async fn resolve((is_proxy, host): (bool, String)) -> (bool, String, Vec<std::net::SocketAddr>) {
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2),
-            tokio::net::lookup_host((host.clone(), 0))).await;
-        match result {
-            Ok(Ok(addresses)) => (is_proxy, host, addresses.collect::<Vec<_>>()),
-            _ => (is_proxy, host, vec![]),
+        let dns = &cfg.dns;
+        for server in dns.nameserver.iter().chain(&dns.default_nameserver)
+            .chain(&dns.proxy_server_nameserver).chain(&dns.fallback)
+            .chain(dns.nameserver_policy.values().flat_map(|v| v.as_slice())).chain(&dns.listen) {
+            if server == "system" { continue; }
+            let host = if let Ok(socket) = server.parse::<std::net::SocketAddr>() {
+                socket.ip().to_string()
+            } else if let Ok(url) = reqwest::Url::parse(server) {
+                url.host_str().unwrap_or(server).trim_matches(['[', ']']).to_string()
+            } else { server.clone() };
+            hosts.insert((false, host));
         }
+        Self { ranges, hosts, warnings }
     }
-    let mut checks = stream::iter(hosts).map(resolve).buffer_unordered(12);
-    while let Some((is_proxy, host, addresses)) = checks.next().await {
-        let source = if is_proxy { "代理服务器" } else { "DNS" };
-        if addresses.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,
-                format!("TUN 配置已拒绝：无法解析 {source} {host}，无法排除网段冲突。请检查 DNS 或使用 IP 地址。")));
+
+    pub(crate) async fn validate(&self, active: &TunConfig, offline: bool) -> io::Result<Vec<String>> {
+        let routes = windows_route_prefixes(active)?;
+        if routes.is_empty() { return Ok(Vec::new()); }
+        let warnings = self.warnings.clone();
+        let ranges = &self.ranges;
+        let hosts = self.hosts.iter().cloned();
+        for &route in &routes {
+            for &(name, other) in ranges { check_range(route, other, name)?; }
+            for &other in routes.range(..route) { check_range(route, other, "其他捕获网段")?; }
         }
-        for address in addresses {
-            for &route in &routes { check_range(route, address.ip().into(), source)?; }
+        if offline {
+            for (proxy, host) in hosts {
+                let source = if proxy { "代理服务器" } else { "DNS" };
+                let ip = host.parse::<std::net::IpAddr>().map_err(|_| io::Error::new(
+                    io::ErrorKind::AddrNotAvailable, format!("offline: {source} {host} requires DNS resolution for TUN checks")))?;
+                for &route in &routes { check_range(route, ip.into(), source)?; }
+            }
+            return Ok(warnings);
         }
+        use futures_util::{stream, StreamExt};
+        async fn resolve((is_proxy, host): (bool, String)) -> (bool, String, Vec<std::net::SocketAddr>) {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+                tokio::net::lookup_host((host.clone(), 0))).await;
+            match result {
+                Ok(Ok(addresses)) => (is_proxy, host, addresses.collect::<Vec<_>>()),
+                _ => (is_proxy, host, vec![]),
+            }
+        }
+        let mut checks = stream::iter(hosts).map(resolve).buffer_unordered(12);
+        while let Some((is_proxy, host, addresses)) = checks.next().await {
+            let source = if is_proxy { "代理服务器" } else { "DNS" };
+            if addresses.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,
+                    format!("TUN 配置已拒绝：无法解析 {source} {host}，无法排除网段冲突。请检查 DNS 或使用 IP 地址。")));
+            }
+            for address in addresses {
+                for &route in &routes { check_range(route, address.ip().into(), source)?; }
+            }
+        }
+        Ok(warnings)
     }
-    Ok(warnings)
 }
 
 #[cfg(windows)]
@@ -710,8 +857,7 @@ async fn run_data_plane(
     router: Arc<RwLock<Arc<Router>>>,
     tracker: Arc<crate::inbound::ConnectionTracker>,
     mut tcp: tcp::TcpLayer,
-    mtu: usize,
-    linux_ipv4_only: bool,
+    (mtu, ipv4_only): (usize, bool),
     mut receive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<io::Result<Option<Vec<u8>>>>,
     send: impl Fn(Vec<u8>) + Clone + Send + Sync + 'static,
 ) -> io::Result<()> {
@@ -722,24 +868,10 @@ async fn run_data_plane(
     use tokio::sync::Semaphore;
     use tokio::time::{Instant, sleep, timeout};
 
-    let udp_slots = Arc::new(Semaphore::new(2048));
+    let udp_slots = Arc::new(Semaphore::new(128));
     let direct_flows = udp_flow::FlowPool::default();
-    let proxy_flows = udp_flow::ProxyFlowPool::default();
-    enum CachedUdpRoute {
-        Direct {
-            generation: usize,
-            peer: SocketAddr,
-            tx: tokio::sync::mpsc::Sender<udp_flow::DirectOutbound>,
-            leaf: String,
-        },
-        Proxy {
-            generation: usize,
-            tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-            leaf: String,
-        },
-    }
-    let udp_cache: Arc<std::sync::Mutex<std::collections::HashMap<(SocketAddr, SocketAddr), CachedUdpRoute>>> =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::with_capacity(256)));
+    let mut udp_cache = udp_flow::Mailboxes::default();
+    let (_lifetime, shutdown) = tokio::sync::watch::channel(());
     let mut timer = Box::pin(sleep(Duration::ZERO));
     while let Some(packet) = tokio::select! {
         packet = poll_fn(&mut receive) => packet?,
@@ -796,7 +928,7 @@ async fn run_data_plane(
                 }).abort_handle()
             }, &send);
             if let Some(delay) = tcp.poll_delay() {
-                timer.as_mut().reset(Instant::now() + delay);
+                timer.as_mut().reset(Instant::now() + delay.max(Duration::from_millis(1)));
                 if timer.as_mut().poll(cx).is_ready() {
                     cx.waker().wake_by_ref();
                 }
@@ -804,7 +936,7 @@ async fn run_data_plane(
             Poll::Pending::<Option<Vec<u8>>>
         }) => packet,
     } {
-        if packet.len() > mtu || (linux_ipv4_only && !linux_ipv4_ingress(&packet, mtu)) {
+        if !valid_ingress(&packet, mtu, ipv4_only) {
             continue;
         }
         // The TCP path validates the entire packet before giving it to smoltcp.
@@ -823,192 +955,110 @@ async fn run_data_plane(
             destination,
             payload,
         } = datagram;
-        // Fast-path: synchronous FIFO dispatch for established game/UDP flows
-        // (zero tokio::spawn, zero rule re-evaluation, zero packet reordering).
-        if !hijack {
-            let current_gen = router
-                .read()
-                .map(|r| Arc::as_ptr(&*r) as usize)
-                .unwrap_or(0);
-            let fast_sent = if let Ok(mut cache) = udp_cache.lock() {
-                if let Some(entry) = cache.get(&(source, destination)) {
-                    match entry {
-                        CachedUdpRoute::Direct {
-                            generation,
-                            peer,
-                            tx,
-                            leaf,
-                        } if *generation == current_gen && !tx.is_closed() => {
-                            let data = &packet[payload.clone()];
-                            let _ = tx.try_send(udp_flow::DirectOutbound {
-                                peer: *peer,
-                                destination,
-                                payload: data.to_vec(),
-                            });
-                            tracker.add_policy_traffic(leaf, data.len() as u64, 0);
-                            true
-                        }
-                        CachedUdpRoute::Proxy {
-                            generation,
-                            tx,
-                            leaf,
-                        } if *generation == current_gen && !tx.is_closed() => {
-                            let data = &packet[payload.clone()];
-                            let _ = tx.try_send(data.to_vec());
-                            tracker.add_policy_traffic(leaf, data.len() as u64, 0);
-                            true
-                        }
-                        _ => {
-                            cache.remove(&(source, destination));
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if fast_sent {
-                continue;
-            }
-        }
-        let Ok(permit) = Arc::clone(&udp_slots).try_acquire_owned() else {
-            continue;
-        };
-        let router = Arc::clone(&router);
-        let tracker = Arc::clone(&tracker);
+        let Ok((active, mut epoch)) = router.read().map(|r| (r.clone(), r.outbounds().routes())) else { continue };
+        let generation = *epoch.borrow();
+        let mut stop = shutdown.clone();
         let send = send.clone();
-        let direct_flows = direct_flows.clone();
-        let proxy_flows = proxy_flows.clone();
-        let udp_cache = Arc::clone(&udp_cache);
+        if hijack {
+            let Ok(permit) = udp_slots.clone().try_acquire_owned() else { continue };
+            let shared = router.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                tokio::select! {
+                    biased;
+                    _ = epoch.changed() => {}
+                    _ = stop.changed() => {}
+                    reply = crate::dns::listener_reply(&shared, &packet[payload]) => {
+                        if let Some(raw) = reply.and_then(|r| udp_reply(destination, source, &r, mtu)) { send(raw); }
+                    }
+                }
+            });
+            continue;
+        }
+        let Some(mut rx) = udp_cache.enqueue((source, destination), generation, &packet[payload], mtu) else { continue };
+        let tracker = tracker.clone();
+        let direct = direct_flows.clone();
+        let version = epoch.clone();
+        let lifetime = stop.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let payload = &packet[payload];
-            if hijack {
-                if let Some(reply) = crate::dns::listener_reply(&router, payload).await
-                    && let Some(raw) = udp_reply(destination, source, &reply, mtu)
-                {
-                    send(raw);
+            let session = async {
+                let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else { return };
+                let (outbound, effective, resolved) = active.decide_udp(&target).await;
+                let manager = active.outbounds();
+                let leaf = manager.resolve_leaf_name(&outbound);
+                if version.has_changed().unwrap_or(true) { return; }
+                if let Some(cfg) = manager.lookup_persistent_udp_proxy(&leaf) {
+                    let _ = crate::outbound::udp::run_udp_session(&cfg, effective, manager.dns(), rx,
+                        |n| tracker.add_policy_traffic(&leaf, n as u64, 0),
+                        |reply| {
+                            if version.has_changed().unwrap_or(true) { return false; }
+                            if let Some(raw) = udp_reply(destination, source, reply, mtu) {
+                                tracker.add_policy_traffic(&leaf, 0, reply.len() as u64);
+                                send(raw);
+                            }
+                            true
+                        }).await;
+                    return;
                 }
-                return;
-            }
-            let shared_router = router;
-            let router = shared_router.read().unwrap().clone();
-            let generation = Arc::as_ptr(&router) as usize;
-            let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else {
-                return;
-            };
-            let (outbound, effective, resolved) = router.decide_udp(&target).await;
-            let leaf_name = router.outbounds().resolve_leaf_name(&outbound);
-            if let Some(proxy_cfg) = router.outbounds().lookup_persistent_udp_proxy(&outbound) {
-                tracker.add_policy_traffic(&leaf_name, payload.len() as u64, 0);
-                let key = udp_flow::ProxyFlowKey {
-                    source,
-                    destination,
-                    outbound: leaf_name.clone(),
-                    generation,
-                };
-                let flow_leaf = leaf_name.clone();
-                let dns = Arc::clone(router.outbounds().dns());
-                if let Some(tx) = proxy_flows.send(key, proxy_cfg, effective, dns, payload, move |reply| {
-                    if !shared_router
-                        .read()
-                        .is_ok_and(|current| Arc::ptr_eq(&current, &router))
-                    {
-                        return false;
-                    }
-                    tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
-                    if let Some(raw) = udp_reply(destination, source, reply, mtu) {
-                        send(raw);
-                    }
-                    true
-                }) && let Ok(mut cache) = udp_cache.lock()
-                {
-                    if cache.len() >= 4096 {
-                        cache.retain(|_, v| match v {
-                            CachedUdpRoute::Direct { tx, .. } => !tx.is_closed(),
-                            CachedUdpRoute::Proxy { tx, .. } => !tx.is_closed(),
-                        });
-                    }
-                    cache.insert(
-                        (source, destination),
-                        CachedUdpRoute::Proxy {
-                            generation,
-                            tx,
-                            leaf: leaf_name,
-                        },
-                    );
-                }
-                return;
-            }
-            let reply = match router
-                .outbounds()
-                .exchange_udp(&outbound, &effective, payload)
-                .await
-            {
-                Ok(Some(reply)) => {
-                    tracker.add_policy_traffic(&leaf_name, payload.len() as u64, reply.len() as u64);
-                    reply
-                }
-                Ok(None) => {
-                    let Ok(peer) = direct_udp_peer(&effective, router.outbounds(), resolved.as_deref()).await else {
-                        return;
-                    };
-                    if !shared_router
-                        .read()
-                        .is_ok_and(|current| Arc::ptr_eq(&current, &router))
-                    {
-                        return;
-                    }
-                    tracker.add_policy_traffic(&leaf_name, payload.len() as u64, 0);
-                    let key = udp_flow::FlowKey {
-                        source,
-                        destination,
-                        peer,
-                        generation,
-                    };
-                    let flow_leaf = leaf_name.clone();
-                    if let Some(tx) = direct_flows.send(key, payload, move |reply_src, reply| {
-                        if !shared_router
-                            .read()
-                            .is_ok_and(|current| Arc::ptr_eq(&current, &router))
-                        {
-                            return false;
-                        }
-                        tracker.add_policy_traffic(&flow_leaf, 0, reply.len() as u64);
-                        if let Some(raw) = udp_reply(reply_src, source, reply, mtu) {
+                if manager.is_direct(&leaf) {
+                    let Ok(peer) = direct_udp_peer(&effective, manager, resolved.as_deref()).await else { return };
+                    let key = udp_flow::FlowKey { source, destination, peer, generation };
+                    let replies = tracker.clone();
+                    let name = leaf.clone();
+                    let live = version.clone();
+                    let Some(tx) = direct.get_or_spawn(key, version.clone(), lifetime, move |from, reply| {
+                        if live.has_changed().unwrap_or(true) { return false; }
+                        if let Some(raw) = udp_reply(from, source, reply, mtu) {
+                            replies.add_policy_traffic(&name, 0, reply.len() as u64);
                             send(raw);
                         }
                         true
-                    }) && let Ok(mut cache) = udp_cache.lock()
-                    {
-                        if cache.len() >= 4096 {
-                            cache.retain(|_, v| match v {
-                                CachedUdpRoute::Direct { tx, .. } => !tx.is_closed(),
-                                CachedUdpRoute::Proxy { tx, .. } => !tx.is_closed(),
-                            });
-                        }
-                        cache.insert(
-                            (source, destination),
-                            CachedUdpRoute::Direct {
-                                generation,
-                                peer,
-                                tx,
-                                leaf: leaf_name,
-                            },
-                        );
+                    }) else { return };
+                    loop {
+                        let data = tokio::select! {
+                            _ = tx.closed() => break,
+                            res = timeout(Duration::from_secs(120), rx.recv()) => match res { Ok(Some(data)) => data, _ => break },
+                        };
+                        let len = data.len();
+                        if version.has_changed().unwrap_or(true) { break; }
+                        if tx.send(udp_flow::DirectOutbound { peer, destination, payload: data }).await.is_ok() {
+                            tracker.add_policy_traffic(&leaf, len as u64, 0);
+                        } else { udp_flow::dropped(); }
                     }
                     return;
                 }
-                Err(_) => return,
+                while let Ok(Some(data)) = timeout(Duration::from_secs(120), rx.recv()).await {
+                    let Ok(Some(reply)) = manager.exchange_udp(&leaf, &effective, &data).await else { break };
+                    if version.has_changed().unwrap_or(true) { break; }
+                    if let Some(raw) = udp_reply(destination, source, &reply, mtu) {
+                        tracker.add_policy_traffic(&leaf, data.len() as u64, reply.len() as u64);
+                        send(raw);
+                    }
+                }
             };
-            if let Some(raw) = udp_reply(destination, source, &reply, mtu) {
-                send(raw);
+            tokio::select! {
+                biased;
+                _ = epoch.changed() => {}
+                _ = stop.changed() => {}
+                _ = session => {}
             }
         });
     }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
+fn valid_ingress(raw: &[u8], mtu: usize, ipv4_only: bool) -> bool {
+    if raw.len() > mtu { return false; }
+    match raw.first().map(|b| b >> 4) {
+        Some(4) => linux_ipv4_ingress(raw, mtu),
+        Some(6) if !ipv4_only => packet::IpPacket::parse(raw).is_some_and(|ip| {
+            ip.payload.end == raw.len() && !ip.source.is_unspecified() && !ip.source.is_multicast()
+                && !ip.destination.is_unspecified() && !ip.destination.is_multicast()
+                && matches!(ip.protocol, smoltcp::wire::IpProtocol::Tcp | smoltcp::wire::IpProtocol::Udp)
+        }),
+        _ => false,
+    }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android", test))]
@@ -1022,7 +1072,7 @@ fn linux_ipv4_ingress(raw: &[u8], mtu: usize) -> bool {
     };
     let source = ip.src_addr();
     let dest = ip.dst_addr();
-    if ip.header_len() < 20
+    if ip.header_len() < 20 || usize::from(ip.total_len()) != raw.len()
         || ip.more_frags()
         || ip.frag_offset() != 0
         || !ip.verify_checksum()
@@ -1125,6 +1175,7 @@ mod tests {
         let source = "198.18.0.1:50000".parse().unwrap();
         let destination = "192.0.2.1:53".parse().unwrap();
         let raw = build_udp_packet(source, destination, b"hello").unwrap();
+        assert!(valid_ingress(&raw, raw.len(), false));
         assert!(linux_ipv4_ingress(&raw, raw.len()));
         assert!(!linux_ipv4_ingress(&raw, raw.len() - 1));
 
@@ -1145,6 +1196,47 @@ mod tests {
                 build_udp_packet(src.parse().unwrap(), dst.parse().unwrap(), b"hello").unwrap();
             assert!(!linux_ipv4_ingress(&raw, 1500), "accepted {src} -> {dst}");
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn udp_policy_change_revokes_the_live_direct_socket() {
+        use crate::{config::{RawRule, RouteMode}, geoip::GeoIpDb, route::Sites};
+        use tokio::time::{timeout, Duration};
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = peer.local_addr().unwrap();
+        let src = "192.0.2.9:32000".parse().unwrap();
+        let manager = Arc::new(OutboundManager::new(vec![], &Default::default(), vec![],
+            Arc::new(crate::dns::DnsResolver::new(&Default::default())), vec![]));
+        let policy = Arc::new(Router::new(vec![RawRule::Mihomo("MATCH,REJECT".into())],
+            &Default::default(), "REJECT".into(), "REJECT".into(), RouteMode::Direct, manager,
+            Arc::new(GeoIpDb::load(None,None)), false, Sites::default()).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (replies, mut inbound) = tokio::sync::mpsc::unbounded_channel();
+        let table = Arc::new(RwLock::new(policy.clone()));
+        let task = tokio::spawn(async move {
+            run_data_plane(TunConfig::default(), table,
+                Arc::new(crate::inbound::ConnectionTracker::new()),
+                tcp::TcpLayer::new(Ipv4Addr::new(192,0,2,1),None,1400), (1400, false),
+                |cx| rx.poll_recv(cx).map(Ok), move |raw| { let _ = replies.send(raw); }).await
+        });
+        for i in 0..16 {
+            tx.send(build_udp_packet(src,dest,&[i]).unwrap()).await.unwrap();
+        }
+        let mut buf = [0;16];
+        let mut addr = None;
+        for i in 0..16 {
+            let (n,from) = timeout(Duration::from_secs(3),peer.recv_from(&mut buf)).await.unwrap().unwrap();
+            assert_eq!(&buf[..n], &[i]);
+            assert_eq!(*addr.get_or_insert(from), from);
+        }
+        policy.set_mode(RouteMode::Rule);
+        tx.send(build_udp_packet(src,dest,b"deny").unwrap()).await.unwrap();
+        peer.send_to(b"stale",addr.unwrap()).await.unwrap();
+        assert!(timeout(Duration::from_millis(150),peer.recv_from(&mut buf)).await.is_err());
+        assert!(inbound.try_recv().is_err());
+        drop(tx);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1192,6 +1284,8 @@ mod tests {
         let source = "[fd00:a7e0:726f::2]:53000".parse().unwrap();
         let destination = "[2001:db8::53]:53".parse().unwrap();
         let mut query = build_udp_packet(source, destination, b"query").unwrap();
+        assert!(valid_ingress(&query, 1400, false));
+        assert!(!valid_ingress(&query, 1400, true));
         let end = query.len();
         query.extend_from_slice(b"trailing");
         let request = parse_udp_datagram(&query).unwrap();

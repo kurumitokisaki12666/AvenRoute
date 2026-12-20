@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+from release_gate import VERSION
 import subprocess
 import sys
 
@@ -43,13 +44,14 @@ def check_files(folder, release, expected):
 
 def main(folder):
     tag, expected = os.environ["TAG"], os.environ["SUMS_SHA256"]
-    require(re.fullmatch(r"v\d+\.\d+\.\d+", tag, re.ASCII), "expected a stable version tag")
+    require(re.fullmatch("v" + VERSION, tag, re.ASCII), "expected a stable version tag")
     require(re.fullmatch("[0-9a-f]{64}", expected), "expected lowercase SHA-256")
     repo = os.environ["GITHUB_REPOSITORY"]
     branch = gh("api", f"repos/{repo}/branches/main")
     require(branch["protected"] and branch["commit"]["sha"] == os.environ["GITHUB_SHA"],
             "dispatch from the current protected main")
     sha = gh("api", f"repos/{repo}/commits/tags/{tag}")["sha"]
+    require(sha == branch["commit"]["sha"], "tag must still identify current main")
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], check=True)
     runs = gh("api", f"repos/{repo}/actions/workflows/build.yml/runs?head_sha={sha}&event=push")
     for ref in (tag, "main"):

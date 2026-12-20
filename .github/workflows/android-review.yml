@@ -1,0 +1,37 @@
+name: Native core regression
+on:
+  push:
+    branches: ['codex/051-review']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-review-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked
+      - run: cargo test --locked --offline
+      - run: cargo build --locked --offline
+      - name: Loopback and policy suites
+        run: |
+          failed=0
+          for suite in smoke config_check group_check provider_check provider_transaction reload_policy relay_accounting; do
+            echo "::group::$suite"
+            timeout 120 python3 "tests/$suite.py" "$PWD/target/debug/AvenRoute" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Linux TUN
+        if: success() || failure()
+        run: |
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+          sudo bash tests/linux_tun.sh "$PWD/target/debug/AvenRoute" "$(id -u)" "$(id -g)"

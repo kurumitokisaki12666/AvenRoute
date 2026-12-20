@@ -350,12 +350,8 @@ impl Origin {
         let (mut meta, body) = response.into_parts();
         let token = meta.status.as_str().to_string();
         clean(&mut meta.headers)?;
-        let mut head = as_head(&format!("HTTP/1.1 {token} Response"), &meta.headers);
-        let copy=ops.clone();
-        let (ok,head)=hooks::blocking(move|| (hooks::apply(&mut head,&copy,true),head)).await?;
-        if !ok {
-            return Err(invalid());
-        }
+        let head = as_head(&format!("HTTP/1.1 {token} Response"), &meta.headers);
+        let head = response_headers(head, &ops).await?;
         meta.headers = parse_head(&head)?;
         let body = if is_head {
             full(vec![])
@@ -365,6 +361,24 @@ impl Origin {
         Ok(Response::from_parts(meta, body))
     }
 }
+async fn response_headers(mut head: Vec<u8>, ops: &[Op]) -> io::Result<Vec<u8>> {
+    let (ok, head) = if ops.iter().any(Op::is_script) {
+        let owned = ops.to_vec();
+        hooks::blocking(move || (hooks::apply(&mut head,&owned,true),head)).await?
+    } else {
+        (hooks::apply(&mut head, ops, true), head)
+    };
+    if ok { Ok(head) } else { Err(invalid()) }
+}
+
+#[tokio::test]
+async fn plain_headers_ignore_full_script_queue() {
+    let _all = hooks::SLOTS.acquire_many(4).await.unwrap();
+    let raw = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+    let out = tokio::time::timeout(std::time::Duration::from_millis(100), response_headers(raw.clone(), &[])).await.unwrap().unwrap();
+    assert_eq!(out,raw);
+}
+
 // Idle deadline follows traffic in either direction, including streaming replies.
 pub struct Activity<T>(pub T, pub tokio::sync::watch::Sender<tokio::time::Instant>);
 impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {

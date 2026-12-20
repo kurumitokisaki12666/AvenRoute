@@ -997,8 +997,8 @@ impl AppConfig {
             }
             let ranged = matches!(proxy.proxy_type.to_ascii_lowercase().as_str(),"hy2"|"hysteria2")
                 && proxy.ports.as_deref().is_some_and(|s|!s.trim().is_empty());
-            if proxy.proxy_type.eq_ignore_ascii_case("vless") && matches!(proxy.flow.as_deref(),Some("xtls-rprx-vision"|"xtls-rprx-vision-udp443")) && proxy.reality_opts.as_ref().and_then(|opts|opts.public_key.as_deref()).is_none_or(|key|key.trim().is_empty()) {
-                missing("VLESS Vision requires REALITY with a non-empty public-key".to_owned())?;
+            if proxy.proxy_type.eq_ignore_ascii_case("vless") && proxy.flow.as_deref().map(str::trim).is_some_and(|f|f.eq_ignore_ascii_case("xtls-rprx-vision") || f.eq_ignore_ascii_case("xtls-rprx-vision-udp443")) && proxy.reality_opts.as_ref().and_then(|opts|opts.public_key.as_deref()).is_none_or(|key|key.trim().is_empty()) {
+                return Err(strict_policy_error("VLESS Vision requires REALITY with a non-empty public-key"));
             }
             if self.strict_routing && (proxy.server.trim().is_empty() || (proxy.port == 0 && !ranged)) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
@@ -1526,6 +1526,13 @@ rules:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vision_needs_key_even_with_case_and_spaces() {
+        for flow in [" XTLS-RPRX-VISION ", "XtLs-rprx-vision-UDP443"] {
+            let mut cfg = parse_mihomo_yaml(&format!("mixed-port: 7890\nproxies:\n  - {{name: test, type: vless, server: localhost, port: 443, flow: '{flow}'}}")).unwrap();
+            assert!(cfg.validate_policy_outbounds(&mut HashMap::new()).unwrap_err().to_string().contains("public-key"));
+        }
+    }
     #[test]
     fn bracketed_ipv6_proxy_hosts_are_normalized() {
         let proxy: super::ProxyConfig = serde_yaml::from_str(

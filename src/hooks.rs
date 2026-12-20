@@ -35,6 +35,7 @@ fn allowed(name: &str) -> bool {
         )
 }
 impl Op {
+    pub(crate) fn is_script(&self) -> bool { self.name.is_empty() }
     #[cfg(test)]
     pub fn fixture() -> Self {
         Self {
@@ -267,8 +268,8 @@ pub(crate) fn force_close(head:&mut Vec<u8>){
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     *head=out;
 }
+pub(crate) static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
 pub(crate) async fn blocking<T:Send+'static>(f:impl FnOnce()->T+Send+'static)->io::Result<T>{
-    static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
     let permit=tokio::time::timeout(std::time::Duration::from_millis(500),SLOTS.acquire()).await
         .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"rewrite queue busy"))?
         .map_err(io::Error::other)?;
